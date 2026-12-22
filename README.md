@@ -87,6 +87,8 @@ $$R_t = w_t B^{*}_t + (1 - w_t) O_t$$
 
 The video is encoded once, and the original audio is copied unchanged.
 
+**Related work.** Estimating a watermark from its repetition is not a new idea: Dekel et al. [5] recover the watermark, its opacity and the clean images from a collection of images with the same mark. This program applies the principle to a single video. It uses the inpainted video as the first guess of the background and mixes both results per pixel by their expected error.
+
 ## Installation
 
 You need Python 3.10 or newer, [FFmpeg](https://ffmpeg.org) and [ProPainter](https://github.com/sczhou/ProPainter) with its own dependencies. An NVIDIA GPU is strongly recommended; the results on this page were computed on an RTX 3080 with 10 GB.
@@ -197,6 +199,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 2. S. Zhou, C. Li, K. C. K. Chan, C. C. Loy. *ProPainter: Improving Propagation and Transformer for Video Inpainting.* ICCV 2023. [arXiv:2309.03897](https://arxiv.org/abs/2309.03897)
 3. A. Telea. *An Image Inpainting Technique Based on the Fast Marching Method.* Journal of Graphics Tools, 2004.
 4. Z. Wang, A. C. Bovik, H. R. Sheikh, E. P. Simoncelli. *Image Quality Assessment: From Error Visibility to Structural Similarity.* IEEE Transactions on Image Processing, 2004.
+5. T. Dekel, M. Rubinstein, C. Liu, W. T. Freeman. *On the Effectiveness of Visible Watermarks.* CVPR 2017. [Open access](https://openaccess.thecvf.com/content_cvpr_2017/html/Dekel_On_the_Effectiveness_CVPR_2017_paper.html)
 
 Footage in the demos: [*Peacock walking and eating*](https://commons.wikimedia.org/wiki/File:Peacock_walking_and_eating.webm) by Mx. Granger, CC0.
 
