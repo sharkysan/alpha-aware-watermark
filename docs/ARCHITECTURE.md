@@ -52,6 +52,7 @@ watermark_remover/
 ├── assets/             # logo, stylesheet and typeface of the UI
 ├── alpha.py            # alpha estimation and inverse compositing
 ├── alpha_recovery.py   # real picture under translucent overlays
+├── batch.py            # whole folders with one set of settings
 ├── cancellation.py     # stop signal for running jobs
 ├── checkpoints.py      # resumable analytic/residual chunk checkpoints
 ├── chunks.py           # bounded scene chunk planning
@@ -62,6 +63,7 @@ watermark_remover/
 ├── masks.py            # mask primitives
 ├── models.py           # typed configuration/value objects
 ├── motion.py           # optical-flow alignment
+├── overlay_finder.py   # suggests boxes for logos that stay in place
 ├── overlay_locator.py  # finds a lost overlay again by its look
 ├── pipeline.py         # orchestration
 ├── ports.py            # protocols

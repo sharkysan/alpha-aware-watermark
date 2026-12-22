@@ -37,6 +37,12 @@ When SAM 2.1 loses the watermark, for example at a jump in front of a busy backg
 
 Repeat `--region X Y W H` for several watermarks. Distant ones are processed in separate crops, and long videos in segments that fit into GPU memory.
 
+### Find, test and batch
+
+- **Find Logo** (`--find-logo`) suggests the box for a logo that stays in place. It looks for edges that last while the picture moves and needs no extra model.
+- **Test 2 Seconds First** (`--frames START END`) shows the result on a short part before a long run.
+- **Batch** processes a whole folder with one box and one set of settings. Boxes adapt to other resolutions with the same shape, finished videos are skipped, and a failed video does not stop the rest.
+
 ### Redesigned UI
 
 New logo, keyframe selection, mask preview, live progress and log, a Stop button that also ends ProPainter, and a layout that adapts from wide screens to phones. Results go to `./outputs` and never overwrite earlier ones.

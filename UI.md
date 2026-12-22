@@ -23,9 +23,10 @@ Gradio starts a local web application and prints its local address in the termin
 1. **Input Video**: drop a file. The preflight check runs automatically.
 2. **Processing Mode**: choose one watermark or several regions.
 3. **Keyframe**: pick a frame where the watermark is easy to see, with the slider or the thumbnails.
-4. **Select Watermark Region**: drag a box around the watermark. The box can be moved and resized.
+4. **Select Watermark Region**: click **Find Logo** for a suggestion, or drag a box around the watermark. The box can be moved and resized.
 5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again. Logos that jump are found again automatically.
-6. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
+6. **Test 2 Seconds First**: check the result on a short part around the keyframe. It is shown in the preview and not saved to the output directory.
+7. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
 
 Confirming is a preview. A run without it uses the same box and gives the same mask.
 
@@ -72,6 +73,12 @@ for a single session without editing `.env`. Both fields stay editable in the
 UI, and preflight still validates whatever ends up in them.
 
 `.env` is gitignored; `.env.example` is the committed template.
+
+## Batch tab
+
+Load one example video in the Main tab, draw the box and test it. Then choose a folder in the Batch tab. Every video in it is processed with the same box and settings, and the results go to a folder named `clean` next to the videos unless you choose another one.
+
+Videos must have the same picture shape as the example; other resolutions are fine. You can stop at any time and start again later, because finished videos are skipped.
 
 ## Settings tab
 
