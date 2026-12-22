@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import shutil
 import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -13,19 +16,49 @@ from .alpha import (
     residual_inpaint_mask,
     temporal_median,
 )
+from .cancellation import CancelToken
 from .checkpoints import CheckpointStore
-from .chunks import FrameChunk, iter_scene_chunks
+from .chunks import FrameChunk, iter_scene_chunks, plan_inpaint_segments
 from .disk import ensure_pipeline_disk_space, estimate_disk_space
 from .infra import ProPainterAdapter, SubprocessCommandRunner, require_executable
-from .mask_providers import DirectoryMaskProvider, MaskProvider, RegionMaskProvider
+from .mask_providers import (
+    DirectoryMaskProvider,
+    MaskProvider,
+    MultiRegionMaskProvider,
+    RegionMaskProvider,
+)
 from .models import PipelineConfig, QualityMetrics, Region
 from .motion import aligned_temporal_median
 from .ports import CommandRunner
 from .progress import PipelineProgress, ProgressReporter, ignore_progress
 from .reporting import write_quality_report
-from .roi import composite_roi_video, crop_sequences, find_mask_union_roi
+from .roi import (
+    InpaintedPatch,
+    composite_patches,
+    crop_sequence,
+    find_mask_rois,
+    min_roi_side,
+)
+from .sam21 import Sam21Segmenter
 from .scenes import Scene, detect_scenes
 from .video import encode_frames, extract_frames, mux_original_audio, probe_video
+
+# Pixels ProPainter may hold on the GPU per run (width x height x frames).
+SEGMENT_PIXEL_BUDGET = 24_000_000
+SEGMENT_MIN_FRAMES = 40
+SEGMENT_MAX_FRAMES = 400
+SEGMENT_CONTEXT_FRAMES = 8
+
+
+@dataclass(frozen=True)
+class _Workspace:
+    """Directories holding the per-frame artifacts of one run."""
+
+    temp: Path
+    analytic: Path
+    residual: Path
+    debug: Path
+    sam_masks: Path
 
 
 class WatermarkRemovalPipeline:
@@ -37,26 +70,76 @@ class WatermarkRemovalPipeline:
         runner: CommandRunner | None = None,
         mask_provider: MaskProvider | None = None,
         progress_reporter: ProgressReporter | None = None,
+        cancel: CancelToken | None = None,
+        segmenter: Sam21Segmenter | None = None,
     ) -> None:
         self.config = config
-        self.runner = runner or SubprocessCommandRunner()
+        self._cancel = cancel or CancelToken()
+        self.runner = runner or SubprocessCommandRunner(self._cancel)
         self._mask_provider = mask_provider
         self._progress_reporter = progress_reporter or ignore_progress
+        self._segmenter = segmenter
 
     def run(self) -> Path:
         self._report(0.01, "validation", "Validating configuration")
         self.config.validate()
         require_executable("ffmpeg")
-
         if not self.config.input_path.exists():
             raise FileNotFoundError(self.config.input_path)
 
         width, height, fps, frame_count = probe_video(self.config.input_path)
-        self._report(0.05, "preflight", "Checking disk space and processing prerequisites")
+        self._report(0.02, "preflight", "Checking disk space and processing prerequisites")
         self._preflight_disk_space(width, height, frame_count)
-        mask_provider = self._mask_provider or self._build_mask_provider(width, height)
+        inpainter = self._build_inpainter()
+        inpainter.validate()
 
-        inpainter = ProPainterAdapter(
+        store = CheckpointStore(self.config) if self.config.resume else None
+        if store is not None:
+            store.prepare()
+            self._report(0.03, "checkpoint", "Prepared resumable chunk checkpoints")
+
+        with tempfile.TemporaryDirectory(prefix="alpha_wm_") as temp:
+            work = self._workspace(Path(temp), store)
+            self._report(0.04, "extracting", "Extracting source frames")
+            frame_paths = extract_frames(self.config.input_path, work.temp / "frames", self.runner)
+            self._report(0.10, "scenes", "Detecting scenes")
+            scenes = detect_scenes(
+                frame_paths,
+                threshold=self.config.scene_threshold,
+                min_scene_length=self.config.min_scene_length,
+            )
+            self._report(0.14, "scenes", f"Scenes detected: {len(scenes)}")
+
+            mask_provider = self._mask_provider or self._build_mask_provider(
+                width, height, frame_paths, work
+            )
+            metrics = self._prepare_frames(
+                frame_paths, scenes, mask_provider, width, height, work, store
+            )
+            generated = self._inpaint_and_encode(scenes, width, height, fps, work, inpainter)
+
+            self._report(0.96, "muxing", "Restoring original audio and writing output video")
+            mux_original_audio(
+                generated,
+                self.config.input_path,
+                self.config.output_path,
+                self.runner,
+            )
+
+        self._report(0.99, "reporting", "Writing quality report")
+        write_quality_report(self.config.report_path, metrics)
+        if store is not None:
+            store.cleanup()
+        self._report(1.0, "complete", "Processing completed successfully")
+        return self.config.output_path
+
+    def _report(self, fraction: float, stage: str, message: str) -> None:
+        """Publish progress; every report is also a point where a stop request takes effect."""
+        self._cancel.raise_if_cancelled()
+        self._progress_reporter(PipelineProgress(min(1.0, fraction), stage, message))
+
+    def _build_inpainter(self) -> ProPainterAdapter:
+        return ProPainterAdapter(
             repo_dir=self.config.propainter_dir,
             runner=self.runner,
             neighbor_length=self.config.neighbor_length,
@@ -65,167 +148,189 @@ class WatermarkRemovalPipeline:
             fp16=self.config.fp16,
             python_executable=self.config.propainter_python,
         )
-        inpainter.validate()
 
+    def _workspace(self, temp: Path, store: CheckpointStore | None) -> _Workspace:
+        root = store.root if store is not None else temp
+        work = _Workspace(
+            temp=temp,
+            analytic=store.analytic_dir if store is not None else root / "analytic",
+            residual=store.residual_dir if store is not None else root / "residual_masks",
+            debug=store.debug_dir if store is not None else root / "debug",
+            sam_masks=store.sam_mask_dir if store is not None else root / "sam_masks",
+        )
+        work.analytic.mkdir(parents=True, exist_ok=True)
+        work.residual.mkdir(parents=True, exist_ok=True)
+        if self.config.save_debug:
+            work.debug.mkdir(parents=True, exist_ok=True)
+        return work
+
+    def _prepare_frames(
+        self,
+        frame_paths: list[Path],
+        scenes: list[Scene],
+        mask_provider: MaskProvider,
+        width: int,
+        height: int,
+        work: _Workspace,
+        store: CheckpointStore | None,
+    ) -> list[QualityMetrics]:
+        """Write the base frame and the ProPainter mask for every source frame."""
         metrics: list[QualityMetrics] = []
-        checkpoint_store = CheckpointStore(self.config) if self.config.resume else None
-        if checkpoint_store is not None:
-            checkpoint_store.prepare()
-            self._report(0.07, "checkpoint", "Prepared resumable chunk checkpoints")
-
-        with tempfile.TemporaryDirectory(prefix="alpha_wm_") as temp:
-            temp_dir = Path(temp)
-            raw_dir = temp_dir / "frames"
-            inpainted_dir = temp_dir / "inpainted"
-
-            if checkpoint_store is None:
-                analytic_dir = temp_dir / "analytic"
-                residual_dir = temp_dir / "residual_masks"
-                debug_dir = temp_dir / "debug"
-                analytic_dir.mkdir()
-                residual_dir.mkdir()
-                if self.config.save_debug:
-                    debug_dir.mkdir()
-            else:
-                analytic_dir = checkpoint_store.analytic_dir
-                residual_dir = checkpoint_store.residual_dir
-                debug_dir = checkpoint_store.debug_dir
-
-            self._report(0.10, "extracting", "Extracting source frames")
-            frame_paths = extract_frames(
-                self.config.input_path,
-                raw_dir,
-                self.runner,
-            )
-            self._report(0.18, "scenes", "Detecting scene boundaries")
-            scenes = detect_scenes(
-                frame_paths,
-                threshold=self.config.scene_threshold,
-                min_scene_length=self.config.min_scene_length,
-            )
-
-            processed_frames = 0
-            total_frames = max(len(frame_paths), 1)
-            for scene in scenes:
-                for chunk in iter_scene_chunks(
-                    scene,
-                    chunk_size=self.config.chunk_size,
-                    temporal_radius=self.config.temporal_radius,
-                ):
-                    chunk_metrics = (
-                        checkpoint_store.load_chunk(chunk)
-                        if checkpoint_store is not None
-                        else None
-                    )
-                    if chunk_metrics is None:
-                        loaded = self._load_chunk(frame_paths, chunk)
+        total = max(len(frame_paths), 1)
+        for number, scene in enumerate(scenes, start=1):
+            message = f"Preparing scene {number}/{len(scenes)} (frames {scene.start}-{scene.end - 1})"
+            for chunk in iter_scene_chunks(
+                scene,
+                chunk_size=self.config.chunk_size,
+                temporal_radius=self.config.temporal_radius,
+            ):
+                self._report(0.35 + 0.15 * len(metrics) / total, "processing", message)
+                chunk_metrics = store.load_chunk(chunk) if store is not None else None
+                if chunk_metrics is None:
+                    if self.config.recovery == "analytic":
                         chunk_metrics = self._process_chunk(
-                            loaded=loaded,
+                            loaded=self._load_chunk(frame_paths, chunk),
                             scene=scene,
                             chunk=chunk,
                             mask_provider=mask_provider,
                             frame_width=width,
                             frame_height=height,
-                            analytic_dir=analytic_dir,
-                            residual_dir=residual_dir,
-                            debug_dir=debug_dir,
+                            analytic_dir=work.analytic,
+                            residual_dir=work.residual,
+                            debug_dir=work.debug,
                         )
-                        if checkpoint_store is not None:
-                            checkpoint_store.save_chunk(chunk, chunk_metrics)
                     else:
-                        self._report(
-                            0.20 + 0.55 * min(processed_frames / total_frames, 1.0),
-                            "resuming",
-                            (
-                                "Reusing checkpointed frames "
-                                f"{chunk.process_start}-{chunk.process_end - 1}"
-                            ),
+                        chunk_metrics = self._mask_chunk(
+                            frame_paths, chunk, mask_provider, width, height, work
                         )
-
-                    metrics.extend(chunk_metrics)
-                    processed_frames += chunk.process_end - chunk.process_start
-                    processing_fraction = min(processed_frames / total_frames, 1.0)
+                    if store is not None:
+                        store.save_chunk(chunk, chunk_metrics)
+                else:
                     self._report(
-                        0.20 + 0.55 * processing_fraction,
-                        "processing",
-                        f"Processed {min(processed_frames, total_frames)}/{total_frames} frames",
+                        0.35 + 0.15 * len(metrics) / total,
+                        "resuming",
+                        f"Reusing checkpointed frames {chunk.process_start}-{chunk.process_end - 1}",
                     )
+                metrics.extend(chunk_metrics)
+        return metrics
 
-            roi = find_mask_union_roi(
-                residual_dir,
-                width,
-                height,
-                padding=self.config.roi_padding,
+    def _mask_chunk(
+        self,
+        frame_paths: list[Path],
+        chunk: FrameChunk,
+        mask_provider: MaskProvider,
+        width: int,
+        height: int,
+        work: _Workspace,
+    ) -> list[QualityMetrics]:
+        """Hand the whole watermark mask to ProPainter and keep the source frame as base."""
+        metrics: list[QualityMetrics] = []
+        size = self.config.residual_dilate * 2 + 1
+        kernel: np.ndarray = np.ones((size, size), np.uint8)
+        for index in range(chunk.process_start, chunk.process_end):
+            support = mask_provider.get_mask(index, width, height) > 0
+            residual = cv2.dilate(support.astype(np.uint8) * 255, kernel)
+            shutil.copyfile(frame_paths[index], work.analytic / f"{index:05d}.png")
+            cv2.imwrite(str(work.residual / f"{index:05d}.png"), residual)
+            metrics.append(
+                QualityMetrics(
+                    frame_index=index,
+                    support_pixels=int(support.sum()),
+                    residual_pixels=int((residual > 0).sum()),
+                    mean_alpha=0.0,
+                    mean_confidence=0.0,
+                )
             )
-            if roi is None:
-                self._report(
-                    0.80,
-                    "inpainting",
-                    "No residual pixels require ProPainter; encoding analytic result",
-                )
-                generated_video = encode_frames(
-                    analytic_dir,
-                    inpainted_dir / "analytic.mp4",
-                    fps,
-                    self.runner,
-                    pattern="%05d.png",
-                )
-            else:
-                roi_frames_dir = temp_dir / "roi_frames"
-                roi_masks_dir = temp_dir / "roi_masks"
-                composite_dir = temp_dir / "composited"
-                crop_sequences(
-                    analytic_dir,
-                    residual_dir,
-                    roi,
-                    roi_frames_dir,
-                    roi_masks_dir,
-                )
-                roi_fraction = (roi.width * roi.height) / max(1, width * height)
-                self._report(
-                    0.80,
-                    "inpainting",
-                    (
-                        "Running ProPainter on residual ROI "
-                        f"{roi.width}×{roi.height} ({roi_fraction:.1%} of full frame)"
-                    ),
-                )
-                roi_video = inpainter.inpaint(
-                    roi_frames_dir,
-                    roi_masks_dir,
-                    inpainted_dir,
-                )
-                self._report(0.89, "compositing", "Compositing inpainted ROI into full frames")
-                composite_roi_video(
-                    analytic_dir,
-                    roi_video,
-                    roi,
-                    composite_dir,
-                )
-                generated_video = encode_frames(
-                    composite_dir,
-                    inpainted_dir / "composited.mp4",
-                    fps,
-                    self.runner,
-                )
+        return metrics
 
-            self._report(0.94, "muxing", "Restoring original audio and writing output video")
-            mux_original_audio(
-                generated_video,
-                self.config.input_path,
-                self.config.output_path,
-                self.runner,
+    def _inpaint_and_encode(
+        self,
+        scenes: list[Scene],
+        width: int,
+        height: int,
+        fps: float,
+        work: _Workspace,
+        inpainter: ProPainterAdapter,
+    ) -> Path:
+        frames = sorted(work.analytic.glob("*.png"))
+        masks = [work.residual / frame.name for frame in frames]
+        patches = self._inpaint(frames, masks, scenes, width, height, work, inpainter)
+        encoded = work.temp / "encoded.mp4"
+        if not patches:
+            self._report(0.92, "encoding", "Nothing to inpaint; encoding frames")
+            return encode_frames(work.analytic, encoded, fps, self.runner, pattern="%05d.png")
+
+        self._report(0.88, "compositing", "Blending inpainted areas into full frames")
+        composite_dir = work.temp / "composited"
+        composite_patches(frames, masks, patches, composite_dir)
+        self._report(0.92, "encoding", "Encoding output video")
+        return encode_frames(composite_dir, encoded, fps, self.runner)
+
+    def _inpaint(
+        self,
+        frames: list[Path],
+        masks: list[Path],
+        scenes: list[Scene],
+        width: int,
+        height: int,
+        work: _Workspace,
+        inpainter: ProPainterAdapter,
+    ) -> list[InpaintedPatch]:
+        """Run ProPainter once per watermark area and bounded segment."""
+        min_side = min_roi_side(self.config.resize_ratio)
+        areas = find_mask_rois(masks, width, height, self.config.roi_padding, min_side)
+        if not areas:
+            return []
+        largest = max(roi.width * roi.height for roi in areas) * self.config.resize_ratio**2
+        length = int(SEGMENT_PIXEL_BUDGET / max(1.0, largest))
+        length = max(SEGMENT_MIN_FRAMES, min(SEGMENT_MAX_FRAMES, length))
+        segments = plan_inpaint_segments(scenes, length, SEGMENT_CONTEXT_FRAMES)
+
+        patches: list[InpaintedPatch] = []
+        for number, segment in enumerate(segments):
+            segment_masks = masks[segment.load_start : segment.load_end]
+            segment_frames = frames[segment.load_start : segment.load_end]
+            rois = find_mask_rois(
+                segment_masks, width, height, self.config.roi_padding, min_side
             )
+            for area, roi in enumerate(rois):
+                name = f"segment_{number:04d}_{area:02d}"
+                frames_dir = work.temp / "roi" / name
+                masks_dir = work.temp / "roi_masks" / name
+                if not crop_sequence(segment_frames, segment_masks, roi, frames_dir, masks_dir):
+                    continue
+                done = (number + area / len(rois)) / len(segments)
+                share = 1.0 / (len(rois) * len(segments))
+                message = (
+                    f"Inpainting with ProPainter: part {number + 1}/{len(segments)}, "
+                    f"area {area + 1}/{len(rois)} ({roi.width}×{roi.height})"
+                )
+                result = inpainter.inpaint(
+                    frames_dir,
+                    masks_dir,
+                    work.temp / "inpainted",
+                    on_progress=self._inpaint_progress(done, share, message),
+                )
+                skip = segment.process_start - segment.load_start
+                kept = result[skip : skip + segment.process_length]
+                patches.append(InpaintedPatch(segment.process_start, roi, kept))
+        return patches
 
-        self._report(0.98, "reporting", "Writing quality report")
-        write_quality_report(self.config.report_path, metrics)
-        if checkpoint_store is not None:
-            checkpoint_store.cleanup()
-        self._report(1.0, "complete", "Processing completed successfully")
-        return self.config.output_path
+    def _inpaint_progress(
+        self,
+        done: float,
+        share: float,
+        message: str,
+    ) -> Callable[[float], None]:
+        self._report(0.50 + 0.38 * done, "inpainting", message)
 
-    def _report(self, fraction: float, stage: str, message: str) -> None:
-        self._progress_reporter(PipelineProgress(fraction, stage, message))
+        def report(fraction: float) -> None:
+            # Called from the output reader thread, where raising would not stop the run.
+            if not self._cancel.cancelled:
+                overall = 0.50 + 0.38 * (done + share * fraction)
+                self._progress_reporter(PipelineProgress(min(1.0, overall), "inpainting", message))
+
+        return report
 
     def _preflight_disk_space(self, width: int, height: int, frame_count: int) -> None:
         estimate = estimate_disk_space(
@@ -241,22 +346,71 @@ class WatermarkRemovalPipeline:
             estimate,
         )
 
-    def _build_mask_provider(self, width: int, height: int) -> MaskProvider:
-        region = self._resolve_region(width, height)
-        fallback = RegionMaskProvider(region)
+    def _build_mask_provider(
+        self,
+        width: int,
+        height: int,
+        frame_paths: list[Path],
+        work: _Workspace,
+    ) -> MaskProvider:
+        regions = self._resolve_regions(width, height)
+        fallback: MaskProvider = (
+            RegionMaskProvider(regions[0])
+            if len(regions) == 1
+            else MultiRegionMaskProvider(regions)
+        )
         if self.config.mask_dir is not None:
             return DirectoryMaskProvider(self.config.mask_dir, fallback=fallback)
+        if self.config.mask_source == "sam":
+            self._track_with_sam(frame_paths, regions, work.sam_masks)
+            return DirectoryMaskProvider(work.sam_masks)
         return fallback
 
-    def _resolve_region(self, width: int, height: int) -> Region:
-        if self.config.region is not None:
-            return self.config.region.clamp(width, height)
-        return Region(
-            x=int(width * 0.872),
-            y=int(height * 0.755),
-            width=int(width * 0.095),
-            height=int(height * 0.175),
-        ).clamp(width, height)
+    def _track_with_sam(
+        self,
+        frame_paths: list[Path],
+        regions: tuple[Region, ...],
+        output_dir: Path,
+    ) -> None:
+        total = len(frame_paths)
+        if len(list(output_dir.glob("*.png"))) == total:
+            self._report(0.35, "tracking", "Reusing checkpointed SAM 2.1 masks")
+            return
+
+        keyframe = min(self.config.keyframe, total - 1)
+        self._report(0.15, "tracking", f"Loading SAM 2.1 ({self.config.sam_model})")
+        segmenter = self._segmenter or Sam21Segmenter(self.config.sam_model)
+        message = f"Tracking watermark in both directions from frame {keyframe}"
+        try:
+            reused = segmenter.track(
+                frame_paths,
+                keyframe,
+                regions,
+                output_dir,
+                on_progress=lambda done, count: self._report(
+                    0.16 + 0.18 * done / count, "tracking", message
+                ),
+                cancel=self._cancel,
+            )
+        finally:
+            segmenter.close()
+        summary = f"SAM 2.1 masks ready for {total} frames"
+        if reused:
+            summary += f"; {reused} kept an earlier mask because tracking lost the watermark"
+        self._report(0.34, "tracking", summary)
+
+    def _resolve_regions(self, width: int, height: int) -> tuple[Region, ...]:
+        selected = self.config.selected_regions
+        if selected:
+            return tuple(region.clamp(width, height) for region in selected)
+        return (
+            Region(
+                x=int(width * 0.872),
+                y=int(height * 0.755),
+                width=int(width * 0.095),
+                height=int(height * 0.175),
+            ).clamp(width, height),
+        )
 
     @staticmethod
     def _load_chunk(

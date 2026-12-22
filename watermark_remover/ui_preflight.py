@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .disk import estimate_disk_space
+from .sam21 import sam_available
 from .video import probe_video
 
 
@@ -25,6 +26,7 @@ def build_ui_preflight_report(
     *,
     propainter_python: str | Path | None = None,
     save_debug: bool = False,
+    use_sam: bool = False,
 ) -> UiPreflightReport:
     """Return a human-readable readiness report for one prospective UI run."""
     issues: list[str] = []
@@ -83,6 +85,14 @@ def build_ui_preflight_report(
                 issues.append("Scratch filesystem does not have enough free space.")
             if output_free < estimate.output_bytes:
                 issues.append("Output filesystem does not have enough free space.")
+
+    if use_sam:
+        installed = sam_available()
+        rows.append(("SAM 2.1", "Installed" if installed else "Not installed"))
+        if not installed:
+            issues.append(
+                'SAM 2.1 is not installed. Run pip install -e ".[sam]" or use the rectangle.'
+            )
 
     ffmpeg_path = shutil.which("ffmpeg")
     rows.append(("FFmpeg", ffmpeg_path or "Not found"))

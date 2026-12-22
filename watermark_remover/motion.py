@@ -30,6 +30,8 @@ def align_to_reference(
     )
 
     height, width = reference_gray.shape
+    grid_x: np.ndarray
+    grid_y: np.ndarray
     grid_x, grid_y = np.meshgrid(
         np.arange(width, dtype=np.float32),
         np.arange(height, dtype=np.float32),

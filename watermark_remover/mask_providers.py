@@ -45,6 +45,32 @@ class RegionMaskProvider:
 
 
 @dataclass(frozen=True)
+class MultiRegionMaskProvider:
+    """Provide the union of several rectangular support regions for every frame."""
+
+    regions: tuple[Region, ...]
+    feather_sigma: float = 1.0
+
+    def get_mask(
+        self,
+        frame_index: int,
+        frame_width: int,
+        frame_height: int,
+    ) -> np.ndarray:
+        del frame_index
+        union: np.ndarray = np.zeros((frame_height, frame_width), np.uint8)
+        for region in self.regions:
+            mask = region_mask(
+                frame_width,
+                frame_height,
+                region,
+                feather_sigma=self.feather_sigma,
+            )
+            union = np.maximum(union, mask)
+        return union
+
+
+@dataclass(frozen=True)
 class DirectoryMaskProvider:
     """Read per-frame masks from a directory with an optional fallback strategy."""
 

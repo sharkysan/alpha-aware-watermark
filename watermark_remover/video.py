@@ -69,8 +69,14 @@ def encode_frames(
             "18",
             "-preset",
             "medium",
-            "-pix_fmt",
-            "yuv420p",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             str(output_path),
         ]
     )
@@ -83,6 +89,7 @@ def mux_original_audio(
     output_path: Path,
     runner: CommandRunner,
 ) -> None:
+    """Add the source audio without encoding the finished video a second time."""
     runner.run(
         [
             "ffmpeg",
@@ -96,14 +103,9 @@ def mux_original_audio(
             "-map",
             "1:a?",
             "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-preset",
-            "medium",
+            "copy",
             "-c:a",
             "copy",
-            "-shortest",
             "-movflags",
             "+faststart",
             str(output_path),

@@ -1,4 +1,4 @@
-import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -6,85 +6,92 @@ import pytest
 from watermark_remover.infra import ProPainterAdapter, SubprocessCommandRunner
 
 
-class FakeRunner:
-    def __init__(self):
+class FakeProPainter:
+    """Stands in for the ProPainter process: writes one output frame per input frame."""
+
+    def __init__(self, missing: int = 0):
         self.calls = []
+        self.missing = missing
 
-    def run(self, args, cwd=None):
+    def run(self, args, cwd=None, on_line=None):
         self.calls.append((args, cwd))
+        frames = Path(args[args.index("--video") + 1])
+        output = Path(args[args.index("--output") + 1]) / frames.name / "frames"
+        output.mkdir(parents=True)
+        for index in range(len(list(frames.glob("*.png"))) - self.missing):
+            (output / f"{index:04d}.png").write_bytes(b"png")
+        if on_line is not None:
+            on_line(" 50%|#####     | 6/12 [00:03<00:03,  1.9it/s]")
+            on_line("Pretrained flow completion model has loaded...")
 
 
-def test_propainter_builds_expected_command(tmp_path: Path):
+def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "ProPainter"
     repo.mkdir()
     (repo / "inference_propainter.py").write_text("# stub", encoding="utf-8")
+    return repo
 
-    runner = FakeRunner()
-    adapter = ProPainterAdapter(
-        repo_dir=repo,
-        runner=runner,
-        neighbor_length=6,
-        ref_stride=14,
-        resize_ratio=0.75,
-        fp16=True,
-    )
 
-    adapter.validate()
-    assert adapter.inference_script.exists()
+def _adapter(repo: Path, runner, **overrides) -> ProPainterAdapter:
+    values = {"neighbor_length": 6, "ref_stride": 14, "resize_ratio": 0.75, "fp16": True}
+    values.update(overrides)
+    return ProPainterAdapter(repo_dir=repo, runner=runner, **values)
+
+
+def _sequence(tmp_path: Path, count: int) -> tuple[Path, Path]:
+    frames, masks = tmp_path / "frames", tmp_path / "masks"
+    for folder in (frames, masks):
+        folder.mkdir()
+        for index in range(count):
+            (folder / f"{index:05d}.png").write_bytes(b"png")
+    return frames, masks
+
+
+def test_propainter_writes_lossless_frames_to_our_own_directory(tmp_path: Path):
+    repo = _repo(tmp_path)
+    runner = FakeProPainter()
+    frames, masks = _sequence(tmp_path, 3)
+    progress: list[float] = []
+
+    result = _adapter(repo, runner).inpaint(frames, masks, tmp_path / "out", progress.append)
+
+    command, cwd = runner.calls[0]
+    assert cwd == repo
+    assert "--save_frames" in command
+    assert "--fp16" in command
+    assert command[command.index("--output") + 1] == str((tmp_path / "out").resolve())
+    assert command[command.index("--resize_ratio") + 1] == "0.75"
+    assert [path.stem for path in result] == ["0000", "0001", "0002"]
+    assert progress == [0.5]
+
+
+def test_propainter_rejects_an_incomplete_result(tmp_path: Path):
+    frames, masks = _sequence(tmp_path, 3)
+    adapter = _adapter(_repo(tmp_path), FakeProPainter(missing=1))
+    with pytest.raises(RuntimeError, match="returned 2 frames, but 3"):
+        adapter.inpaint(frames, masks, tmp_path / "out")
 
 
 def test_propainter_uses_selected_python(tmp_path: Path):
-    repo = tmp_path / "ProPainter"
-    repo.mkdir()
-    (repo / "inference_propainter.py").write_text("# stub", encoding="utf-8")
     python = tmp_path / "env" / "python.exe"
     python.parent.mkdir()
     python.write_bytes(b"python")
-
-    adapter = ProPainterAdapter(
-        repo_dir=repo,
-        runner=FakeRunner(),
-        neighbor_length=10,
-        ref_stride=10,
-        resize_ratio=1.0,
-        fp16=False,
-        python_executable=python,
-    )
-
+    adapter = _adapter(_repo(tmp_path), FakeProPainter(), python_executable=python)
     adapter.validate()
     assert adapter.resolved_python_executable == str(python)
 
 
-def test_subprocess_runner_surfaces_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(*args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=8,
-            cmd=args[0],
-            stderr="Unrecognized option 'vsync'.",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fail)
-
+def test_subprocess_runner_surfaces_stderr() -> None:
+    script = "import sys; sys.stderr.write(\"Unrecognized option 'vsync'.\"); sys.exit(8)"
     with pytest.raises(RuntimeError) as exc_info:
-        SubprocessCommandRunner().run(["ffmpeg", "-bad-option"])
-
+        SubprocessCommandRunner().run([sys.executable, "-c", script])
     message = str(exc_info.value)
     assert "exit code 8" in message
-    assert "ffmpeg" in message
     assert "Unrecognized option 'vsync'." in message
 
 
-def test_subprocess_runner_captures_text_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-
-    def succeed(*args, **kwargs):
-        calls.append((args, kwargs))
-        return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", succeed)
-    SubprocessCommandRunner().run(["ffmpeg", "-version"])
-
-    _, kwargs = calls[0]
-    assert kwargs["check"] is True
-    assert kwargs["text"] is True
-    assert kwargs["capture_output"] is True
+def test_subprocess_runner_streams_carriage_return_progress() -> None:
+    script = "import sys; sys.stderr.write('step 1\\rstep 2\\rstep 3\\n')"
+    lines: list[str] = []
+    SubprocessCommandRunner().run([sys.executable, "-c", script], on_line=lines.append)
+    assert lines == ["step 1", "step 2", "step 3"]

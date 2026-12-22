@@ -33,7 +33,8 @@ Checkpoint reuse is guarded by a fingerprint containing:
 
 - source video path, size and modification timestamp;
 - mask-directory file identities when masks are used;
-- selected region;
+- selected regions, mask source, SAM 2.1 model and keyframe;
+- recovery method;
 - scene/chunk/temporal settings;
 - motion-compensation setting;
 - alpha/confidence/residual-mask settings;
@@ -48,4 +49,4 @@ A chunk is reusable only when its completion record is valid and every expected 
 
 Checkpoint data is retained when processing fails or is interrupted. After the output video and quality report are written successfully, the per-input checkpoint directory is removed automatically.
 
-The current implementation checkpoints the analytic/residual recovery phase. Source-frame extraction and the final ProPainter pass are repeated after a restart.
+SAM 2.1 masks and the prepared frames and masks are checkpointed. Source-frame extraction and the final ProPainter pass are repeated after a restart.

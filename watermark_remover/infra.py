@@ -1,32 +1,116 @@
 from __future__ import annotations
 
+import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
+from typing import IO
 
+from .cancellation import CancelToken, PipelineCancelled
 from .ports import CommandRunner
+
+_POLL_SECONDS = 0.2
+_KEPT_LINES = 60
+_TQDM_STEP = re.compile(r"\|\s*(\d+)/(\d+)\s*\[")
 
 
 class SubprocessCommandRunner:
-    """Thin adapter around subprocess for dependency inversion and testability."""
+    """Run external commands so they can be observed and stopped."""
 
-    def run(self, args: list[str], cwd: Path | None = None) -> None:
+    def __init__(self, cancel: CancelToken | None = None) -> None:
+        self._cancel = cancel or CancelToken()
+
+    def run(
+        self,
+        args: list[str],
+        cwd: Path | None = None,
+        on_line: Callable[[str], None] | None = None,
+    ) -> None:
+        self._cancel.raise_if_cancelled()
+        process = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=os.name != "nt",
+        )
+        stdout: deque[str] = deque(maxlen=_KEPT_LINES)
+        stderr: deque[str] = deque(maxlen=_KEPT_LINES)
+        readers = [
+            _start_reader(process.stdout, stdout, None),
+            _start_reader(process.stderr, stderr, on_line),
+        ]
         try:
-            subprocess.run(
-                args,
-                cwd=cwd,
-                check=True,
-                text=True,
-                capture_output=True,
+            while True:
+                try:
+                    process.wait(timeout=_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    self._cancel.raise_if_cancelled()
+        except BaseException:
+            _stop_process_tree(process)
+            raise
+        finally:
+            for reader in readers:
+                reader.join(timeout=5)
+
+        if process.returncode != 0:
+            if self._cancel.cancelled:
+                raise PipelineCancelled
+            details = "\n".join(stderr or stdout).strip()
+            message = (
+                f"Command failed with exit code {process.returncode}: "
+                f"{subprocess.list2cmdline(args)}"
             )
-        except subprocess.CalledProcessError as exc:
-            command = subprocess.list2cmdline(args)
-            details = (exc.stderr or exc.stdout or "").strip()
-            message = f"Command failed with exit code {exc.returncode}: {command}"
-            if details:
-                message = f"{message}\n\n{details}"
-            raise RuntimeError(message) from exc
+            raise RuntimeError(f"{message}\n\n{details}" if details else message)
+
+
+def _start_reader(
+    stream: IO[str] | None,
+    sink: deque[str],
+    on_line: Callable[[str], None] | None,
+) -> threading.Thread:
+    def read() -> None:
+        if stream is None:
+            return
+        with stream:
+            # Universal newlines also split tqdm's carriage-return updates into lines.
+            for raw in stream:
+                line = raw.rstrip()
+                if not line:
+                    continue
+                sink.append(line)
+                if on_line is not None:
+                    on_line(line)
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    return thread
+
+
+def _stop_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop the command and its children; a venv python.exe on Windows is only a launcher."""
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            check=False,
+            capture_output=True,
+        )
+    else:
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait(timeout=10)
 
 
 def require_executable(name: str) -> None:
@@ -73,20 +157,27 @@ class ProPainterAdapter:
                 f"Could not find ProPainter Python executable: {self.python_executable}"
             )
 
-    def inpaint(self, frames_dir: Path, masks_dir: Path, output_dir: Path) -> Path:
+    def inpaint(
+        self,
+        frames_dir: Path,
+        masks_dir: Path,
+        output_dir: Path,
+        on_progress: Callable[[float], None] | None = None,
+    ) -> list[Path]:
+        """Inpaint a frame sequence and return ProPainter's lossless output frames."""
         self.validate()
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        results_dir = self.repo_dir / "results"
-        before = self._snapshot(results_dir)
-
         cmd = [
             self.resolved_python_executable,
-            str(self.inference_script),
+            str(self.inference_script.resolve()),
             "--video",
-            str(frames_dir),
+            str(frames_dir.resolve()),
             "--mask",
-            str(masks_dir),
+            str(masks_dir.resolve()),
+            "--output",
+            str(output_dir.resolve()),
+            "--save_frames",
             "--neighbor_length",
             str(self.neighbor_length),
             "--ref_stride",
@@ -97,36 +188,20 @@ class ProPainterAdapter:
         if self.fp16:
             cmd.append("--fp16")
 
-        self.runner.run(cmd, cwd=self.repo_dir)
+        def report(line: str) -> None:
+            step = _TQDM_STEP.search(line)
+            if step and on_progress is not None and int(step[2]) > 0:
+                on_progress(min(1.0, int(step[1]) / int(step[2])))
 
-        after = self._snapshot(results_dir)
-        new_videos = sorted(
-            [
-                p
-                for p in (after - before)
-                if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm"}
-            ],
-            key=lambda p: p.stat().st_mtime,
+        self.runner.run(cmd, cwd=self.repo_dir, on_line=report)
+
+        frames = sorted(
+            (output_dir / frames_dir.name / "frames").glob("*.png"),
+            key=lambda path: int(path.stem),
         )
-        candidate = new_videos[-1] if new_videos else self._latest_video(results_dir)
-        if candidate is None:
-            raise RuntimeError("ProPainter finished but no output video was found.")
-
-        copied = output_dir / candidate.name
-        shutil.copy2(candidate, copied)
-        return copied
-
-    @staticmethod
-    def _snapshot(root: Path) -> set[Path]:
-        return set(root.rglob("*")) if root.exists() else set()
-
-    @staticmethod
-    def _latest_video(root: Path) -> Path | None:
-        if not root.exists():
-            return None
-        videos = [
-            p
-            for p in root.rglob("*")
-            if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm"}
-        ]
-        return max(videos, key=lambda p: p.stat().st_mtime) if videos else None
+        expected = sum(1 for _ in frames_dir.glob("*.png"))
+        if len(frames) != expected:
+            raise RuntimeError(
+                f"ProPainter returned {len(frames)} frames, but {expected} were expected."
+            )
+        return frames
