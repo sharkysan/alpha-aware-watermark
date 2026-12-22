@@ -95,3 +95,23 @@ def test_subprocess_runner_streams_carriage_return_progress() -> None:
     lines: list[str] = []
     SubprocessCommandRunner().run([sys.executable, "-c", script], on_line=lines.append)
     assert lines == ["step 1", "step 2", "step 3"]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "import sys; sys.stderr.write('torch.OutOfMemoryError: CUDA out of memory.'); sys.exit(1)",
+        "import os; os._exit(-1073741819)",
+    ],
+)
+def test_memory_failures_are_explained(script: str) -> None:
+    if "-1073741819" in script and sys.platform != "win32":
+        pytest.skip("access violations are reported this way on Windows only")
+    with pytest.raises(RuntimeError, match="ran out of memory. Close other programs"):
+        SubprocessCommandRunner().run([sys.executable, "-c", script])
+
+
+def test_other_failures_do_not_blame_memory() -> None:
+    with pytest.raises(RuntimeError) as exc_info:
+        SubprocessCommandRunner().run([sys.executable, "-c", "raise SystemExit(3)"])
+    assert "memory" not in str(exc_info.value)

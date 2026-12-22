@@ -17,6 +17,13 @@ from .ports import CommandRunner
 
 _POLL_SECONDS = 0.2
 _KEPT_LINES = 60
+# Windows reports a failed allocation in native code as an access violation.
+_ACCESS_VIOLATION_CODES = {3221225477, -1073741819}
+_MEMORY_SIGNS = ("out of memory", "insufficient memory", "paging file is too small", "bad_alloc")
+_MEMORY_HINT = (
+    "The computer probably ran out of memory. Close other programs, or lower the inpainting "
+    "resolution (--resize-ratio), and start again."
+)
 _TQDM_STEP = re.compile(r"\|\s*(\d+)/(\d+)\s*\[")
 
 
@@ -72,7 +79,14 @@ class SubprocessCommandRunner:
                 f"Command failed with exit code {process.returncode}: "
                 f"{subprocess.list2cmdline(args)}"
             )
+            if _looks_like_memory_failure(process.returncode, details):
+                message = f"{_MEMORY_HINT}\n\n{message}"
             raise RuntimeError(f"{message}\n\n{details}" if details else message)
+
+
+def _looks_like_memory_failure(return_code: int, output: str) -> bool:
+    lowered = output.lower()
+    return return_code in _ACCESS_VIOLATION_CODES or any(sign in lowered for sign in _MEMORY_SIGNS)
 
 
 def _start_reader(

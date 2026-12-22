@@ -9,7 +9,7 @@ import pytest
 from watermark_remover import sam21
 from watermark_remover.cancellation import CancelToken, PipelineCancelled
 from watermark_remover.models import Region
-from watermark_remover.sam21 import Sam21Segmenter, choose_mask, plan_windows
+from watermark_remover.sam21 import Sam21Segmenter, TrackSummary, plan_windows
 
 SHAPE = (40, 60)
 BOX = Region(10, 10, 20, 8)
@@ -94,12 +94,6 @@ def test_windows_cover_every_frame_and_stay_connected(keyframe: int, count: int,
     assert all(b[1] == a[0] + 1 for a, b in pairwise(backward))
 
 
-def test_choose_mask_keeps_the_last_good_mask_when_tracking_is_lost() -> None:
-    good, lost = np.ones((4, 4), bool), np.zeros((4, 4), bool)
-    assert choose_mask(lost, good, reference_area=16) is good
-    assert choose_mask(good, lost, reference_area=16) is good
-
-
 def test_unknown_model_is_rejected() -> None:
     with pytest.raises(ValueError, match="sam_model"):
         Sam21Segmenter("huge")
@@ -118,11 +112,11 @@ def test_track_writes_all_masks_across_windows(
     progress: list[tuple[int, int]] = []
     out = tmp_path / "masks"
 
-    reused = segmenter.track(
+    summary = segmenter.track(
         _frames(tmp_path, 11), 5, [BOX], out, on_progress=lambda d, n: progress.append((d, n))
     )
 
-    assert reused == 0
+    assert summary == TrackSummary()
     assert [path.name for path in sorted(out.glob("*.png"))] == [f"{i:06d}.png" for i in range(11)]
     assert all(cv2.imread(str(path), 0)[12, 15] == 255 for path in out.glob("*.png"))
     assert progress[-1] == (11, 11)
@@ -134,7 +128,7 @@ def test_track_reuses_the_previous_mask_when_sam_loses_the_watermark(
 ) -> None:
     segmenter._predictor = FakePredictor(lost_brightness=30)
     out = tmp_path / "masks"
-    assert segmenter.track(_frames(tmp_path, 6), 0, [BOX], out) == 1
+    assert segmenter.track(_frames(tmp_path, 6), 0, [BOX], out) == TrackSummary(reused=1)
     assert cv2.imread(str(out / "000003.png"), 0)[12, 15] == 255
 
 

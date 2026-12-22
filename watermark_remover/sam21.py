@@ -7,6 +7,7 @@ import importlib.util
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ import numpy as np
 
 from .cancellation import CancelToken
 from .models import Region
+from .overlay_locator import OverlayLocator, overlay_detail
 
 SAM_MODELS: dict[str, str] = {
     "tiny": "facebook/sam2.1-hiera-tiny",
@@ -30,6 +32,14 @@ WINDOW_FRAMES = 160
 MIN_AREA_RATIO = 0.4
 
 TrackProgress = Callable[[int, int], None]
+
+
+@dataclass(frozen=True)
+class TrackSummary:
+    """In how many frames SAM 2.1 needed help."""
+
+    relocated: int = 0
+    reused: int = 0
 
 
 class SamUnavailableError(RuntimeError):
@@ -67,11 +77,30 @@ def plan_windows(keyframe: int, frame_count: int, size: int) -> list[tuple[int, 
     return windows
 
 
-def choose_mask(tracked: np.ndarray, last_good: np.ndarray, reference_area: int) -> np.ndarray:
-    """Keep the previous mask when the tracker lost most of the watermark."""
-    if int(tracked.sum()) < reference_area * MIN_AREA_RATIO:
-        return last_good
-    return tracked
+class _OverlayTrack:
+    """Decide on the final mask of one watermark for every frame of one direction."""
+
+    def __init__(self, frame: np.ndarray, key_mask: np.ndarray) -> None:
+        self.key_mask = key_mask
+        self.mask = key_mask
+        self._minimum_area = int(key_mask.sum()) * MIN_AREA_RATIO
+        self._locator = OverlayLocator(frame, key_mask)
+
+    def restart(self) -> None:
+        self.mask = self.key_mask
+
+    def update(self, detail: np.ndarray, tracked: np.ndarray, others: np.ndarray) -> str:
+        """Set the mask from the tracker, the overlay's look, or the previous frame."""
+        lost = int(tracked.sum()) < self._minimum_area
+        match = self._locator.locate(detail, others)
+        if match is not None and (lost or self._locator.overrules(match, detail, tracked)):
+            self.mask = match.mask
+            return "relocated"
+        if lost:
+            return "reused"
+        self.mask = tracked
+        self._locator.learn(detail, tracked)
+        return "tracked"
 
 
 class Sam21Segmenter:
@@ -98,14 +127,13 @@ class Sam21Segmenter:
         *,
         on_progress: TrackProgress | None = None,
         cancel: CancelToken | None = None,
-    ) -> int:
-        """Write one mask per frame and return how many frames reused an older mask."""
+    ) -> TrackSummary:
+        """Write one mask per frame and report how often tracking needed help."""
         output_dir.mkdir(parents=True, exist_ok=True)
         token = cancel or CancelToken()
-        reused: set[int] = set()
+        results: dict[str, set[int]] = {"tracked": set(), "relocated": set(), "reused": set()}
         done: set[int] = set()
-        key_masks: list[np.ndarray] = []
-        seeds: list[np.ndarray] = []
+        overlays: list[_OverlayTrack] = []
 
         with self._inference():
             for start, end, reverse in plan_windows(keyframe, len(frame_paths), WINDOW_FRAMES):
@@ -113,29 +141,35 @@ class Sam21Segmenter:
                 frames = [_read_frame(path) for path in frame_paths[start:end]]
                 prompt_index = (end - 1 if reverse else start) - start
                 with self._state(frames) as state:
-                    if not key_masks:
-                        key_masks = self._prompt_boxes(state, prompt_index, regions)
-                        seeds = key_masks
+                    if not overlays:
+                        overlays = [
+                            _OverlayTrack(frames[prompt_index], mask)
+                            for mask in self._prompt_boxes(state, prompt_index, regions)
+                        ]
                     else:
                         if start + prompt_index == keyframe:
-                            seeds = key_masks
-                        self._prompt_masks(state, prompt_index, seeds)
+                            for overlay in overlays:
+                                overlay.restart()
+                        self._prompt_masks(
+                            state, prompt_index, [overlay.mask for overlay in overlays]
+                        )
 
                     for local, masks in self._propagate(state, prompt_index, reverse):
                         token.raise_if_cancelled()
                         index = start + local
-                        kept = [
-                            choose_mask(mask, last, int(key.sum()))
-                            for mask, last, key in zip(masks, seeds, key_masks, strict=True)
-                        ]
-                        if any(k is last for k, last in zip(kept, seeds, strict=True)):
-                            reused.add(index)
-                        seeds = kept
-                        _write_mask(output_dir / f"{index:06d}.png", _merge(kept))
+                        detail = overlay_detail(frames[local])
+                        for number, overlay in enumerate(overlays):
+                            others = _union(
+                                [mask for other, mask in enumerate(masks) if other != number],
+                                detail.shape,
+                            )
+                            results[overlay.update(detail, masks[number], others)].add(index)
+                        merged = _merge([overlay.mask for overlay in overlays])
+                        _write_mask(output_dir / f"{index:06d}.png", merged)
                         done.add(index)
                         if on_progress is not None:
                             on_progress(len(done), len(frame_paths))
-        return len(reused)
+        return TrackSummary(len(results["relocated"]), len(results["reused"]))
 
     def close(self) -> None:
         """Release GPU memory so ProPainter can use it."""
@@ -245,6 +279,13 @@ class _SamState:
 
 def _to_masks(logits: Any) -> list[np.ndarray]:
     return [mask[0] for mask in (logits > 0.0).cpu().numpy()]
+
+
+def _union(masks: Sequence[np.ndarray], shape: tuple[int, ...]) -> np.ndarray:
+    union: np.ndarray = np.zeros(shape, dtype=bool)
+    for mask in masks:
+        union |= mask
+    return union
 
 
 def _merge(masks: Sequence[np.ndarray]) -> np.ndarray:

@@ -13,6 +13,7 @@ from fakes import SimulatedProPainter
 from watermark_remover.cancellation import CancelToken, PipelineCancelled
 from watermark_remover.models import PipelineConfig, Region
 from watermark_remover.pipeline import WatermarkRemovalPipeline
+from watermark_remover.sam21 import TrackSummary
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg is required")
 
@@ -36,7 +37,7 @@ class SimulatedSam:
                 mask[region.y : region.y + region.height, region.x : region.x + region.width] = 255
             cv2.imwrite(str(output_dir / f"{index:06d}.png"), mask)
             on_progress(index + 1, len(frame_paths))
-        return 0
+        return TrackSummary()
 
     def close(self) -> None:
         self.closed = True
