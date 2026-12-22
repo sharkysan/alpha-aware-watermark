@@ -5,7 +5,7 @@ import pytest
 from watermark_remover.alpha_recovery import (
     MAX_FIT_FRAMES,
     fit_overlay,
-    lasting_mask,
+    resting_places,
     sample_frames,
 )
 
@@ -95,18 +95,30 @@ def test_short_clips_are_skipped(clean: np.ndarray) -> None:
     assert fit_overlay(_observed(clean, 0.6)[:4], _inpainted(clean)[:4], MASK) is None
 
 
-def test_lasting_mask_ignores_frames_without_the_logo() -> None:
+def test_static_overlay_has_one_place_without_the_empty_frames() -> None:
     masks = [MASK if index % 3 else np.zeros_like(MASK) for index in range(30)]
-    found = lasting_mask(masks)
-    assert found is not None
-    lasting, present = found
+    ((lasting, present),) = resting_places(masks)
     assert (lasting == MASK).all() and present == [i for i in range(30) if i % 3]
 
 
-def test_moving_overlay_has_no_lasting_mask() -> None:
-    masks = [np.roll(MASK, 6 * index, axis=1) for index in range(20)]
-    assert lasting_mask(masks) is None
-    assert lasting_mask([np.zeros_like(MASK)] * 20) is None
+def test_every_stop_of_a_jumping_overlay_is_a_place() -> None:
+    away = np.roll(MASK, 24, axis=0)
+    masks = [MASK if index // 10 % 2 == 0 else away for index in range(40)]
+    places = resting_places(masks)
+    assert [present[0] for _, present in places] == [0, 10]
+    assert all(len(present) == 20 for _, present in places)
+
+
+def test_moving_overlay_never_rests() -> None:
+    wide = np.zeros((HEIGHT, 400), bool)
+    for speed in (1, 6):
+        masks = []
+        for index in range(30):
+            mask = wide.copy()
+            mask[:, speed * index : speed * index + WIDTH] = MASK
+            masks.append(mask)
+        assert resting_places(masks) == []
+    assert resting_places([np.zeros_like(MASK)] * 20) == []
 
 
 def test_long_videos_are_sampled() -> None:

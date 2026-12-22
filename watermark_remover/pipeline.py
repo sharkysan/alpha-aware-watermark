@@ -16,7 +16,7 @@ from .alpha import (
     residual_inpaint_mask,
     temporal_median,
 )
-from .alpha_recovery import fit_overlay, lasting_mask, sample_frames
+from .alpha_recovery import fit_overlay, resting_places, sample_frames
 from .cancellation import CancelToken
 from .checkpoints import CheckpointStore
 from .chunks import FrameChunk, iter_scene_chunks, plan_inpaint_segments
@@ -329,10 +329,30 @@ class WatermarkRemovalPipeline:
         """Replace inpainted pixels with the real picture where the overlay lets it through."""
         sources = sorted(frames_dir.glob("*.png"))
         masks = [_read_image(masks_dir / path.name, cv2.IMREAD_GRAYSCALE) for path in sources]
-        found = lasting_mask(masks)
-        if found is None:
+        results = [
+            self._recover_place(sources, inpainted, mask, present)
+            for mask, present in resting_places(masks)
+        ]
+        recovered = [result for result in results if result is not None]
+        if not recovered:
             return
-        mask, present = found
+        opacity = float(np.median([value for value, _ in recovered]))
+        share = float(np.mean([value for _, value in recovered]))
+        self._report(
+            0.50 + 0.38 * done,
+            "recovery",
+            f"Recovered real picture detail under the overlay "
+            f"(opacity {opacity:.0%}, {share:.0%} of its area)",
+        )
+
+    def _recover_place(
+        self,
+        sources: list[Path],
+        inpainted: list[Path],
+        mask: np.ndarray,
+        present: list[int],
+    ) -> tuple[float, float] | None:
+        """Improve the frames of one place; return the opacity and the recovered share."""
         rows, columns = np.where(mask)
         # A little surrounding keeps the smoothing inside the model away from the border.
         area = (
@@ -346,7 +366,7 @@ class WatermarkRemovalPipeline:
             mask[area],
         )
         if model is None:
-            return
+            return None
         recovered = 0.0
         for index in present:
             self._cancel.raise_if_cancelled()
@@ -356,12 +376,7 @@ class WatermarkRemovalPipeline:
             recovered += float((weight > 0.5)[mask[area]].mean()) / len(present)
             if not cv2.imwrite(str(inpainted[index]), frame):
                 raise RuntimeError(f"Could not write image: {inpainted[index]}")
-        self._report(
-            0.50 + 0.38 * done,
-            "recovery",
-            f"Recovered real picture detail under the overlay (opacity "
-            f"{model.typical_opacity:.0%}, {recovered:.0%} of its area)",
-        )
+        return model.typical_opacity, recovered
 
     @staticmethod
     def _inpainted_like(path: Path, shape: tuple[int, ...]) -> np.ndarray:

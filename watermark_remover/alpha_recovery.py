@@ -31,8 +31,11 @@ SOURCE_NOISE = 3.0
 # Video stores colour at half resolution, so its error covers larger spots than brightness.
 COLOUR_BLUR = 1.0
 LUMA = np.array([0.114, 0.587, 0.299], np.float32)
-# Overlap of a frame's mask with the lasting one that counts as staying in place.
+# Overlap of two masks that counts as the same place, and as staying there.
+SAME_PLACE = 0.5
 MIN_STABILITY = 0.7
+# Pixels the centre may drift; a slowly moving overlay would blur the estimated opacity.
+MAX_DRIFT = 3.0
 
 
 @dataclass(frozen=True)
@@ -67,27 +70,40 @@ class OverlayModel:
         return _solve(observed, self.colour, self.opacity)
 
 
-def lasting_mask(masks: Sequence[np.ndarray]) -> tuple[np.ndarray, list[int]] | None:
-    """Return the mask of an overlay that stays in place and the frames that show it.
+def resting_places(masks: Sequence[np.ndarray]) -> list[tuple[np.ndarray, list[int]]]:
+    """Return every place where the overlay rests, with its mask and its frames.
 
-    Frames without the overlay are left out, so every stop of a jumping logo counts.
+    A static overlay has one place. A jumping one has a place for every stop.
     """
-    areas = [int(np.count_nonzero(mask)) for mask in masks]
-    largest = max(areas, default=0)
-    present = [index for index, area in enumerate(areas) if area > 0.5 * largest > 0]
-    if len(present) < MIN_FRAMES:
-        return None
-    share = np.zeros(masks[0].shape, np.float32)
-    for index in present:
-        share += masks[index] > 0
-    lasting = share / len(present) > 0.5
-    if not lasting.any():
-        return None
-    overlaps = []
-    for index in present:
-        mask = masks[index] > 0
-        overlaps.append(float((mask & lasting).sum() / max(1, int((mask | lasting).sum()))))
-    return (lasting, present) if float(np.mean(overlaps)) >= MIN_STABILITY else None
+    groups: list[tuple[np.ndarray, list[int]]] = []
+    for index, mask in enumerate(masks):
+        shown = mask > 0
+        if not shown.any():
+            continue
+        for reference, frames in groups:
+            if _overlap(shown, reference) > SAME_PLACE:
+                frames.append(index)
+                break
+        else:
+            groups.append((shown, [index]))
+
+    places = []
+    for _, frames in groups:
+        if len(frames) < MIN_FRAMES:
+            continue
+        share = np.mean([masks[index] > 0 for index in frames], axis=0)
+        lasting = share > 0.5
+        overlaps = [_overlap(masks[index] > 0, lasting) for index in frames]
+        centres = np.array([np.argwhere(masks[index] > 0).mean(axis=0) for index in frames])
+        low, high = np.percentile(centres, [5, 95], axis=0)
+        rests = float((high - low).max()) <= MAX_DRIFT
+        if rests and lasting.any() and float(np.mean(overlaps)) >= MIN_STABILITY:
+            places.append((lasting, frames))
+    return places
+
+
+def _overlap(first: np.ndarray, second: np.ndarray) -> float:
+    return float((first & second).sum() / max(1, int((first | second).sum())))
 
 
 def fit_overlay(
