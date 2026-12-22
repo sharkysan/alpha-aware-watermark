@@ -14,8 +14,10 @@ from watermark_remover.ui import (
     process_video,
     region_from_annotation,
     region_from_points,
+    regions_from_annotation,
     update_region_selection,
 )
+from watermark_remover.ui_media import VideoInfo
 
 
 def test_build_pipeline_config_uses_input_directory_by_default(tmp_path: Path):
@@ -118,7 +120,7 @@ def test_process_video_delegates_progress_and_returns_artifacts(
     updates: list[PipelineProgress] = []
 
     class FakePipeline:
-        def __init__(self, config, progress_reporter=None):
+        def __init__(self, config, progress_reporter=None, **_):
             self.config = config
             self.progress_reporter = progress_reporter
             calls.append(config)
@@ -190,7 +192,7 @@ def test_process_video_does_not_translate_pipeline_failures(
     monkeypatch: pytest.MonkeyPatch,
 ):
     class ExplodingPipeline:
-        def __init__(self, config, progress_reporter=None):
+        def __init__(self, config, progress_reporter=None, **_):
             self.config = config
 
         def run(self):
@@ -236,3 +238,148 @@ def test_launch_app_supplies_css_and_theme_at_launch(monkeypatch: pytest.MonkeyP
     # Guard against forwarding options real Gradio would reject.
     accepted = inspect.signature(gr.Blocks.launch).parameters
     assert set(recorded) <= set(accepted)
+
+
+def test_build_app_prefills_propainter_paths_from_env(monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("gradio")
+    pytest.importorskip("gradio_image_annotation")
+    from watermark_remover import ui
+    from watermark_remover.settings import EnvDefaults
+
+    stored = EnvDefaults(
+        propainter_dir=r"C:\Work\ProPainter",
+        propainter_python=r"C:\envs\propainter\python.exe",
+    )
+    monkeypatch.setattr(ui, "load_env_defaults", lambda: stored)
+
+    app = ui.build_app()
+    values = {
+        block.label: block.value
+        for block in app.blocks.values()
+        if getattr(block, "label", None)
+        in {"ProPainter directory", "ProPainter Python executable"}
+    }
+
+    assert values["ProPainter directory"] == stored.propainter_dir
+    assert values["ProPainter Python executable"] == stored.propainter_python
+
+
+def test_regions_from_annotation_keeps_every_box() -> None:
+    boxes = [
+        {"xmin": 1, "ymin": 2, "xmax": 11, "ymax": 22},
+        {"xmin": 40, "ymin": 30, "xmax": 20, "ymax": 10},
+    ]
+    assert regions_from_annotation({"image": None, "boxes": boxes}) == [
+        Region(1, 2, 10, 20),
+        Region(20, 10, 20, 20),
+    ]
+
+
+def test_existing_results_are_not_overwritten(tmp_path: Path) -> None:
+    (tmp_path / "clip_alpha_clean.mp4").write_bytes(b"first")
+    (tmp_path / "clip_2_alpha_clean.mp4").write_bytes(b"second")
+    config = build_pipeline_config(tmp_path / "clip.mp4", tmp_path, output_dir=tmp_path)
+    assert config.output_path.name == "clip_3_alpha_clean.mp4"
+    assert config.report_path.name == "clip_3_alpha_quality.csv"
+
+
+def _control_values(app_controls: dict[str, object], video: VideoInfo) -> dict[str, object]:
+    return {
+        **app_controls,
+        "video": video,
+        "annotation": {
+            "image": None,
+            "boxes": [
+                {"xmin": 10, "ymin": 20, "xmax": 40, "ymax": 60},
+                {"xmin": 50, "ymin": 60, "xmax": 70, "ymax": 80},
+            ],
+        },
+        "propainter_dir": "ProPainter",
+        "propainter_python": "",
+    }
+
+
+@pytest.fixture
+def control_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """The values the browser sends for an untouched settings tab and two boxes."""
+    pytest.importorskip("gradio")
+    pytest.importorskip("gradio_image_annotation")
+    from watermark_remover import ui
+
+    captured: dict[str, object] = {}
+    connect = ui._connect_events
+
+    def capture(gr, handlers, controls):
+        captured.update({name: controls[name].value for name in ui.CONTROL_NAMES})
+        connect(gr, handlers, controls)
+
+    monkeypatch.setattr(ui, "_connect_events", capture)
+    monkeypatch.setattr(ui, "detect_gpu_name", lambda: None)
+    ui.build_app()
+    video = VideoInfo(str(tmp_path / "clip.mp4"), 640, 360, 25.0, 100, 1000)
+    return _control_values(captured, video)
+
+
+def test_default_controls_form_a_valid_configuration(control_values, tmp_path: Path) -> None:
+    from watermark_remover.ui import _run_settings
+
+    control_values["output_dir"] = str(tmp_path / "out")
+    config = build_pipeline_config(**_run_settings(control_values))
+    assert config.recovery == "inpaint"
+    assert config.selected_regions == (Region(10, 20, 30, 40),)
+    assert config.output_path.parent == tmp_path / "out"
+
+
+def test_multiple_mode_uses_every_box_and_own_masks_replace_sam(control_values) -> None:
+    from watermark_remover.ui import MULTIPLE_MODE, SAM_SOURCE, _run_settings
+
+    control_values.update(mode=MULTIPLE_MODE, mask_source=SAM_SOURCE)
+    settings = _run_settings(control_values)
+    assert len(settings["regions"]) == 2
+    assert settings["mask_source"] == "sam"
+    control_values["mask_dir"] = "masks"
+    assert _run_settings(control_values)["mask_source"] == "region"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"video": None}, "Upload a video"),
+        ({"propainter_dir": " "}, "ProPainter directory"),
+        ({"annotation": None}, "Drag a box"),
+        ({}, None),
+        ({"annotation": None, "mask_dir": "masks"}, None),
+    ],
+)
+def test_missing_input_is_explained_before_a_run(control_values, change, message) -> None:
+    from watermark_remover.ui import _missing_input
+
+    result = _missing_input({**control_values, **change})
+    assert result is None if message is None else message in result
+
+
+def test_theme_can_be_compared_with_the_built_in_themes() -> None:
+    """Gradio does this at launch when analytics are on; plain font names crash there."""
+    gr = pytest.importorskip("gradio")
+    from watermark_remover.ui_theme import build_theme
+
+    theme = build_theme(gr)
+    assert theme.to_dict() != gr.themes.Default().to_dict()
+
+
+def test_app_sends_no_usage_analytics(control_values, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "True")
+    from watermark_remover import ui
+
+    assert ui.build_app().analytics_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("keyframe", "frames", "expected"),
+    [(50, 100, (25, 75)), (0, 100, (0, 50)), (99, 100, (50, 100)), (3, 20, (0, 20))],
+)
+def test_short_test_surrounds_the_keyframe(keyframe, frames, expected) -> None:
+    from watermark_remover.ui import range_around_keyframe
+
+    info = VideoInfo("clip.mp4", 640, 360, 25.0, frames, 1)
+    assert range_around_keyframe(info, keyframe) == expected

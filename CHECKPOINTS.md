@@ -11,7 +11,7 @@ watermark-remove input.mp4 \
 Completed analytic/residual chunks are written beneath:
 
 ```text
-<output-directory>/.alpha_wm_checkpoints/<input-stem>/
+<output-directory>/.alpha_wm_checkpoints/<video name>_<hash of its path>/
 ```
 
 If a run is interrupted, launching the same command again re-extracts the source frames but skips analytic processing for chunks whose checkpoint records and output files are complete.
@@ -25,7 +25,7 @@ watermark-remove input.mp4 \
   --checkpoint-dir /fast/local/checkpoints
 ```
 
-The pipeline creates a dedicated `<input-stem>` child inside that parent. It never removes the parent directory itself.
+The pipeline creates a dedicated child folder for each video inside that parent. It never removes the parent directory itself.
 
 ## Safety and invalidation
 
@@ -33,7 +33,8 @@ Checkpoint reuse is guarded by a fingerprint containing:
 
 - source video path, size and modification timestamp;
 - mask-directory file identities when masks are used;
-- selected region;
+- selected regions, mask source, SAM 2.1 model and keyframe;
+- recovery method;
 - scene/chunk/temporal settings;
 - motion-compensation setting;
 - alpha/confidence/residual-mask settings;
@@ -48,4 +49,4 @@ A chunk is reusable only when its completion record is valid and every expected 
 
 Checkpoint data is retained when processing fails or is interrupted. After the output video and quality report are written successfully, the per-input checkpoint directory is removed automatically.
 
-The current implementation checkpoints the analytic/residual recovery phase. Source-frame extraction and the final ProPainter pass are repeated after a restart.
+SAM 2.1 masks and the prepared frames and masks are checkpointed. Source-frame extraction and the final ProPainter pass are repeated after a restart.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 from .chunks import FrameChunk
 from .models import PipelineConfig, QualityMetrics
 
-CHECKPOINT_ALGORITHM_VERSION = 1
+CHECKPOINT_ALGORITHM_VERSION = 2
 
 
 class CheckpointStore:
@@ -22,6 +23,7 @@ class CheckpointStore:
         self.analytic_dir = self.root / "analytic"
         self.residual_dir = self.root / "residual_masks"
         self.debug_dir = self.root / "debug"
+        self.sam_mask_dir = self.root / "sam_masks"
         self.chunk_dir = self.root / "chunks"
         self.manifest_path = self.root / "manifest.json"
         self.fingerprint = build_checkpoint_fingerprint(config)
@@ -110,6 +112,12 @@ def build_checkpoint_fingerprint(config: PipelineConfig) -> str:
         },
         "mask_dir": _mask_directory_identity(config.mask_dir),
         "region": asdict(config.region) if config.region is not None else None,
+        "regions": [asdict(region) for region in config.regions],
+        "mask_source": config.mask_source,
+        "sam_model": config.sam_model,
+        "keyframe": config.keyframe,
+        "frame_range": config.frame_range,
+        "recovery": config.recovery,
         "temporal_radius": config.temporal_radius,
         "chunk_size": config.chunk_size,
         "scene_threshold": config.scene_threshold,
@@ -130,7 +138,11 @@ def _checkpoint_root(config: PipelineConfig) -> Path:
         if config.checkpoint_dir is not None
         else config.output_path.parent / ".alpha_wm_checkpoints"
     )
-    return parent / config.input_path.stem
+    # The hash keeps videos with equal names apart, and the name can never leave the parent.
+    source = str(config.input_path.expanduser().resolve())
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:10]
+    readable = re.sub(r"[^\w-]+", "_", config.input_path.stem).strip("_")[:60] or "video"
+    return parent / f"{readable}_{digest}"
 
 
 def _mask_directory_identity(mask_dir: Path | None) -> list[dict[str, int | str]] | None:

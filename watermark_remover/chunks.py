@@ -48,3 +48,28 @@ def iter_scene_chunks(
         )
         start = end
     return chunks
+
+
+def plan_inpaint_segments(
+    scenes: list[Scene],
+    max_length: int,
+    context: int,
+    min_length: int = 8,
+) -> list[FrameChunk]:
+    """Group short scenes and split long ones, so each ProPainter run stays bounded.
+
+    Every run reloads the models, hence the grouping. Splits inside a group carry
+    context frames on both sides, which keeps the seams between runs steady.
+    """
+    if max_length < min_length:
+        raise ValueError("max_length must be >= min_length")
+    groups: list[Scene] = []
+    for scene in scenes:
+        fits = bool(groups) and scene.end - groups[-1].start <= max_length
+        if groups and (fits or scene.length < min_length):
+            groups[-1] = Scene(groups[-1].start, scene.end)
+        else:
+            groups.append(scene)
+    return [
+        chunk for group in groups for chunk in iter_scene_chunks(group, max_length, context)
+    ]

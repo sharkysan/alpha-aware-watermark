@@ -6,3 +6,6 @@ htmlcov/
 *.pyc
 /alpha_aware_watermark_remover.egg-info
 /.idea
+/outputs/
+.env
+.playwright-mcp/

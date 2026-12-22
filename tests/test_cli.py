@@ -1,0 +1,54 @@
+from pathlib import Path
+
+import pytest
+
+from watermark_remover.cli import build_parser, config_from_args, config_to_args
+from watermark_remover.models import PipelineConfig, Region
+
+
+def _parse(*args: str) -> PipelineConfig:
+    return config_from_args(build_parser().parse_args(["clip.mp4", "--propainter", "PP", *args]))
+
+
+def test_defaults_keep_the_rectangle_and_inpaint_the_full_mask() -> None:
+    config = _parse()
+    assert config.output_path == Path("clip_alpha_clean.mp4")
+    assert config.selected_regions == ()
+    assert (config.mask_source, config.recovery) == ("region", "inpaint")
+
+
+def test_single_and_repeated_regions_are_combined() -> None:
+    config = _parse(*["--x", "1", "--y", "2", "--w", "3", "--h", "4", "--region", "5", "6", "7", "8", "--region", "9", "10", "11", "12"])
+    assert config.selected_regions == (
+        Region(1, 2, 3, 4),
+        Region(5, 6, 7, 8),
+        Region(9, 10, 11, 12),
+    )
+
+
+def test_incomplete_coordinates_are_rejected() -> None:
+    with pytest.raises(SystemExit, match="together"):
+        _parse("--x", "1")
+
+
+@pytest.mark.parametrize("recovery", ["inpaint", "analytic"])
+def test_command_shown_in_the_ui_reproduces_the_run(recovery: str) -> None:
+    config = PipelineConfig(
+        input_path=Path("my clip.mp4"),
+        propainter_dir=Path("Pro Painter"),
+        propainter_python=Path("env/python.exe"),
+        output_path=Path("out/clean.mp4"),
+        report_path=Path("my clip_alpha_quality.csv"),
+        regions=(Region(1, 2, 3, 4), Region(5, 6, 7, 8)),
+        mask_source="sam",
+        sam_model="small",
+        keyframe=12,
+        recovery=recovery,
+        detail_recovery=recovery == "analytic",
+        motion_compensation=recovery != "analytic",
+        resize_ratio=0.75,
+        fp16=True,
+        roi_padding=40,
+        save_debug=True,
+    )
+    assert config_from_args(build_parser().parse_args(config_to_args(config))) == config

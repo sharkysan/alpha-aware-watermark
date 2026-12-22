@@ -1,6 +1,6 @@
 import pytest
 
-from watermark_remover.chunks import iter_scene_chunks
+from watermark_remover.chunks import iter_scene_chunks, plan_inpaint_segments
 from watermark_remover.scenes import Scene
 
 
@@ -23,3 +23,17 @@ def test_chunks_are_bounded_and_do_not_cross_scene_boundaries():
 def test_invalid_chunk_arguments_raise(chunk_size, radius):
     with pytest.raises(ValueError):
         iter_scene_chunks(Scene(0, 10), chunk_size, radius)
+
+
+def test_inpaint_segments_group_short_scenes_and_split_long_ones() -> None:
+    scenes = [Scene(0, 30), Scene(30, 60), Scene(60, 260), Scene(260, 262)]
+    segments = plan_inpaint_segments(scenes, max_length=100, context=8)
+    assert [(s.process_start, s.process_end) for s in segments] == [
+        (0, 60),
+        (60, 160),
+        (160, 260),
+        (260, 262),
+    ]
+    assert (segments[1].load_start, segments[1].load_end) == (60, 168)
+    # The two-frame tail scene joins its neighbour, so ProPainter still gets enough frames.
+    assert (segments[3].load_start, segments[3].load_end) == (252, 262)

@@ -5,10 +5,10 @@ The repository includes an optional local web UI that wraps the same `PipelineCo
 ## Install
 
 ```bash
-pip install -e ".[ui]"
+pip install -e ".[ui,sam]"
 ```
 
-FFmpeg and ProPainter are still external prerequisites.
+FFmpeg and ProPainter are still external prerequisites. SAM 2.1 needs a PyTorch build for your GPU; see the README. Without the `sam` extra the UI falls back to rectangles.
 
 ## Launch
 
@@ -18,17 +18,23 @@ watermark-remove-ui
 
 Gradio starts a local web application and prints its local address in the terminal.
 
-## Drag-to-select watermark region
+## Workflow
 
-After uploading a video, the UI extracts the first frame and opens it in a bounding-box selector.
+1. **Input Video**: drop a file. The preflight check runs automatically.
+2. **Processing Mode**: choose one watermark or several regions.
+3. **Keyframe**: pick a frame where the watermark is easy to see, with the slider or the thumbnails.
+4. **Select Watermark Region**: click **Find Logo** for a suggestion, or drag a box around the watermark. The box can be moved and resized.
+5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again. Logos that jump are found again automatically.
+6. **Test 2 Seconds First**: check the result on a short part around the keyframe. It is shown in the preview and not saved to the output directory.
+7. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
 
-1. Drag a rectangle around the watermark.
-2. Move the selected rectangle by dragging it, or resize it with its handles.
-3. The UI synchronizes the rectangle into `x`, `y`, `width`, and `height` and enables the custom region automatically.
+Confirming is a preview. A run without it uses the same box and gives the same mask.
 
-The selector keeps at most one active box. Remove it and draw another box to replace the selection. The numeric region fields remain editable for precise manual adjustment.
+**Stop** ends the run, including ProPainter. Closing or reloading the browser tab also stops it.
 
-If a per-frame mask directory is supplied, those masks still take precedence and the region remains the fallback behavior used by the pipeline.
+**Advanced CLI / Config** shows the command that repeats the current run on the command line. Use it when you need exact pixel coordinates or `--resume`.
+
+Results go to `./outputs` unless you choose another directory. Existing results are never overwritten; new ones get a number.
 
 ## ProPainter Python environment
 
@@ -48,27 +54,42 @@ Leave **ProPainter Python executable** blank to use the same Python interpreter 
 
 The preflight runs the selected interpreter from the ProPainter directory and verifies that core runtime imports such as `imageio`, `torch`, `torchvision`, `cv2`, and `numpy` succeed. It also reports the detected Python and PyTorch versions. A missing dependency therefore fails before the expensive video-processing phase starts.
 
-## Available controls
+## Remembering your paths
 
-- upload and preview the input video;
-- draw, move, and resize a rectangular watermark region directly on a preview frame;
-- configure the local ProPainter directory;
-- select the Python executable for the ProPainter environment;
-- choose an output directory;
-- use a per-frame mask directory or the pipeline's region mask;
-- manually edit custom `x`, `y`, `width`, and `height` values;
-- tune temporal radius and chunk size;
-- tune scene-cut detection;
-- enable or disable optical-flow motion compensation;
-- tune alpha confidence and residual-mask thresholds;
-- tune ProPainter neighbour length, reference stride, and resize ratio;
-- enable FP16 and debug-frame output;
-- run preflight checks for FFmpeg, disk capacity, ProPainter, and its Python environment;
-- preview the processed video;
-- download the quality CSV report.
+Both ProPainter fields in the Settings tab can be pre-filled at startup so you do not retype them
+after every restart. Copy `.env.example` to `.env` in the project root and set:
+
+```dotenv
+WATERMARK_PROPAINTER_DIR=C:\Work\ProPainter
+WATERMARK_PROPAINTER_PYTHON=C:\Users\<your-username>\miniconda3\envs\propainter\python.exe
+```
+
+Values are read literally to the end of the line, so Windows paths need no
+escaping and no surrounding quotes. Blank lines, `#` comments, and an `export`
+prefix are all accepted.
+
+Real environment variables win over the file, so you can override either path
+for a single session without editing `.env`. Both fields stay editable in the
+UI, and preflight still validates whatever ends up in them.
+
+`.env` is gitignored; `.env.example` is the committed template.
+
+## Batch tab
+
+Load one example video in the Main tab, draw the box and test it. Then choose a folder in the Batch tab. Every video in it is processed with the same box and settings, and the results go to a folder named `clean` next to the videos unless you choose another one.
+
+Videos must have the same picture shape as the example; other resolutions are fine. You can stop at any time and start again later, because finished videos are skipped.
+
+## Settings tab
+
+- **ProPainter**: directory and Python executable.
+- **Watermark detection**: SAM 2.1 or the plain rectangle, the SAM 2.1 model, or a directory with your own per-frame masks, which replaces both.
+- **Removal**: inpaint the full mask (recommended), or try alpha recovery first for moving or flickering marks. *Recover real detail under translucent overlays* computes the true picture where the overlay lets it through.
+- **Quality and speed**: presets and the individual ProPainter values. Raise *Mask growth* when a thin outline of the watermark remains.
+- **Scenes and debugging**: scene detection, chunk size and debug frames.
 
 The UI does not duplicate processing logic. It translates form values into `PipelineConfig` and delegates the run to `WatermarkRemovalPipeline`, so CLI and UI behaviour stay aligned.
 
 ## Security and deployment
 
-The UI is intended for local use. Do not expose it directly to the public internet without adding appropriate authentication, network controls, upload limits, and deployment hardening.
+The UI is intended for local use. **Browse**, **Play** and the folder buttons act on the computer that runs the server. Do not expose it directly to the public internet without adding appropriate authentication, network controls, upload limits, and deployment hardening.

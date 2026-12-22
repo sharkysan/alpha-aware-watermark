@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -4 48 44" fill="none">
+  <defs>
+    <linearGradient id="alpha-mark" gradientUnits="userSpaceOnUse" x1="4" y1="6" x2="44" y2="38">
+      <stop stop-color="#5BB8FF"/><stop offset=".48" stop-color="#2F6BFF"/><stop offset="1" stop-color="#14C8A8"/>
+    </linearGradient>
+    <clipPath id="alpha-arm"><path d="M0 8.500h48V40H0z"/></clipPath>
+  </defs>
+  <path clip-path="url(#alpha-arm)" d="M39.600 2C33.500 17.500 27 35.500 15.900 35.500 9.100 35.500 4 30.300 4 23.700S9.100 12 15.900 12C27 12 29.600 35.500 39.600 35.500c1.700 0 3.200-.5 4.400-1.300" stroke="url(#alpha-mark)" stroke-width="7"/>
+  <path fill="#5BB8FF" d="M35.800 1.600h5.400V7h-5.400z"/>
+  <path fill="#5BB8FF" opacity=".6" d="M42.500-3.400h4.200V.8h-4.200z"/>
+  <path fill="#5BB8FF" opacity=".38" d="M42.500 3.800h3.200V7h-3.200z"/>
+</svg>

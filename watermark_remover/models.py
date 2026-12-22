@@ -21,6 +21,10 @@ class Region:
         return Region(x, y, width, height)
 
 
+MASK_SOURCES = ("region", "sam")
+RECOVERY_MODES = ("inpaint", "analytic")
+
+
 @dataclass(frozen=True)
 class QualityMetrics:
     frame_index: int
@@ -43,6 +47,13 @@ class PipelineConfig:
     propainter_python: Path | None = None
     mask_dir: Path | None = None
     region: Region | None = None
+    regions: tuple[Region, ...] = ()
+    mask_source: str = "region"
+    sam_model: str = "large"
+    keyframe: int = 0
+    frame_range: tuple[int, int] | None = None
+    recovery: str = "inpaint"
+    detail_recovery: bool = True
     temporal_radius: int = 2
     chunk_size: int = 24
     scene_threshold: float = 0.62
@@ -60,7 +71,24 @@ class PipelineConfig:
     resume: bool = False
     checkpoint_dir: Path | None = None
 
+    @property
+    def selected_regions(self) -> tuple[Region, ...]:
+        """Every user-selected region, from either the single or the multi-region setting."""
+        return self.regions or ((self.region,) if self.region is not None else ())
+
     def validate(self) -> None:
+        if self.mask_source not in MASK_SOURCES:
+            raise ValueError(f"mask_source must be one of: {', '.join(MASK_SOURCES)}")
+        if self.recovery not in RECOVERY_MODES:
+            raise ValueError(f"recovery must be one of: {', '.join(RECOVERY_MODES)}")
+        if self.keyframe < 0:
+            raise ValueError("keyframe must be >= 0")
+        if self.frame_range is not None:
+            start, end = self.frame_range
+            if not 0 <= start < end:
+                raise ValueError("frame_range must be a start frame before an end frame")
+            if self.mask_source == "sam" and not start <= self.keyframe < end:
+                raise ValueError("keyframe must be inside frame_range")
         if self.propainter_python is not None and not self.propainter_python.is_file():
             raise ValueError(
                 f"propainter_python must point to an existing executable file: "

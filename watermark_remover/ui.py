@@ -1,55 +1,75 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
+from .batch import BatchItem, find_videos, run_batch
+from .cancellation import CancelToken
+from .cli import config_to_args
 from .models import PipelineConfig, Region
+from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .presets import preset_values
-from .progress import PipelineProgress, ProgressReporter
+from .progress import ProgressReporter
+from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS, Sam21Segmenter, sam_available
+from .settings import load_env_defaults
+from .ui_desktop import choose_folder, detect_gpu_name, open_path
+from .ui_media import (
+    VideoInfo,
+    blend_mask_preview,
+    read_frame_rgb,
+    read_thumbnails,
+    read_video_info,
+)
 from .ui_preflight import build_ui_preflight_report
+from .ui_render import (
+    BATCH_HEADERS,
+    REPORT_HEADERS,
+    batch_rows,
+    read_report_rows,
+    render_file_card,
+    render_header,
+    render_keyframe_total,
+    render_log,
+    render_progress,
+    render_report_summary,
+    render_run_status,
+    render_step,
+)
+from .ui_session import RunSnapshot, SessionStore
+from .ui_theme import APP_CSS, APP_HEAD, FAVICON, build_theme
 
-APP_CSS = """
-.gradio-container { max-width: 1440px !important; }
-.hero-card {
-    border: 1px solid var(--border-color-primary);
-    border-radius: 18px;
-    padding: 20px 24px;
-    margin-bottom: 14px;
-    background: var(--background-fill-secondary);
-}
-.hero-card h1 { margin: 0 0 6px 0; }
-.hero-subtitle { opacity: 0.78; margin-bottom: 10px; }
-.chips { display: flex; flex-wrap: wrap; gap: 8px; }
-.chip {
-    border: 1px solid var(--border-color-primary);
-    border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 0.82rem;
-    background: var(--background-fill-primary);
-}
-.panel-card {
-    border: 1px solid var(--border-color-primary);
-    border-radius: 16px;
-    padding: 14px;
-    background: var(--background-fill-secondary);
-}
-#watermark-selector { min-height: 520px; }
-#watermark-selector > div { border-radius: 14px; overflow: hidden; }
-.selector-help { font-size: 0.9rem; opacity: 0.78; }
-.primary-action button { min-height: 48px; font-weight: 650; }
-.compact-status { min-height: 42px; }
-"""
+DEFAULT_OUTPUT_DIR = "./outputs"
+TEST_SECONDS = 2.0
+VIDEO_TYPES = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]
+SINGLE_MODE = "Single Watermark (recommended)"
+MULTIPLE_MODE = "Multiple Regions (advanced)"
+SAM_SOURCE = "SAM 2.1: exact shape, tracked through the video"
+REGION_SOURCE = "Rectangle: the whole box in every frame"
+FULL_RECOVERY = "Inpaint the full mask (recommended)"
+ANALYTIC_RECOVERY = "Alpha recovery first (only for moving or flickering marks)"
 
 
 def _optional_path(value: str | Path | None) -> Path | None:
     if value is None or not str(value).strip():
         return None
     return Path(value).expanduser()
+
+
+def _unused_stem(directory: Path, stem: str) -> str:
+    """Number the output name instead of overwriting an earlier result."""
+    candidate, number = stem, 2
+    while (directory / f"{candidate}_alpha_clean.mp4").exists():
+        candidate = f"{stem}_{number}"
+        number += 1
+    return candidate
 
 
 def build_pipeline_config(
@@ -77,13 +97,21 @@ def build_pipeline_config(
     roi_padding: float = 32,
     save_debug: bool = False,
     propainter_python: str | Path | None = None,
+    regions: Sequence[Region] = (),
+    mask_source: str = "region",
+    sam_model: str = DEFAULT_SAM_MODEL,
+    keyframe: float = 0,
+    recovery: str = "inpaint",
+    detail_recovery: bool = True,
+    frame_range: tuple[int, int] | None = None,
 ) -> PipelineConfig:
     """Translate UI values into the same PipelineConfig used by the CLI."""
     input_path = Path(input_video).expanduser()
     propainter_path = Path(propainter_dir).expanduser()
     destination = _optional_path(output_dir) or input_path.parent
-    output_path = destination / f"{input_path.stem}_alpha_clean.mp4"
-    report_path = destination / f"{input_path.stem}_alpha_quality.csv"
+    stem = _unused_stem(destination, input_path.stem)
+    output_path = destination / f"{stem}_alpha_clean.mp4"
+    report_path = destination / f"{stem}_alpha_quality.csv"
 
     region = None
     if custom_region:
@@ -97,6 +125,13 @@ def build_pipeline_config(
         propainter_python=_optional_path(propainter_python),
         mask_dir=_optional_path(mask_dir),
         region=region,
+        regions=tuple(regions),
+        mask_source=mask_source,
+        sam_model=sam_model,
+        keyframe=int(keyframe),
+        frame_range=frame_range,
+        recovery=recovery,
+        detail_recovery=detail_recovery,
         temporal_radius=int(temporal_radius),
         chunk_size=int(chunk_size),
         scene_threshold=float(scene_threshold),
@@ -217,107 +252,54 @@ def update_region_selection(
     )
 
 
+def regions_from_annotation(annotation: dict[str, Any] | None) -> list[Region]:
+    """Convert the selector's bounding boxes into pipeline regions."""
+    regions: list[Region] = []
+    for box in (annotation or {}).get("boxes") or []:
+        left, right = sorted((round(float(box["xmin"])), round(float(box["xmax"]))))
+        top, bottom = sorted((round(float(box["ymin"])), round(float(box["ymax"]))))
+        regions.append(
+            Region(
+                x=max(0, left),
+                y=max(0, top),
+                width=max(1, right - left),
+                height=max(1, bottom - top),
+            )
+        )
+    return regions
+
+
 def region_from_annotation(annotation: dict[str, Any] | None) -> Region | None:
-    """Convert the drag-selector's first bounding box into a pipeline Region."""
-    if not annotation:
-        return None
-    boxes = annotation.get("boxes") or []
-    if not boxes:
-        return None
-    box = boxes[0]
-    xmin = round(float(box["xmin"]))
-    ymin = round(float(box["ymin"]))
-    xmax = round(float(box["xmax"]))
-    ymax = round(float(box["ymax"]))
-    left, right = sorted((xmin, xmax))
-    top, bottom = sorted((ymin, ymax))
-    return Region(
-        x=max(0, left),
-        y=max(0, top),
-        width=max(1, right - left),
-        height=max(1, bottom - top),
-    )
-
-
-def run_ui_preflight(
-    input_video: str | Path | None,
-    propainter_dir: str | Path | None,
-    propainter_python: str | Path | None,
-    output_dir: str | Path | None,
-    save_debug: bool,
-) -> str:
-    """Return the rendered preflight report used by the Gradio panel."""
-    return build_ui_preflight_report(
-        input_video,
-        propainter_dir,
-        output_dir,
-        propainter_python=propainter_python,
-        save_debug=save_debug,
-    ).markdown
+    """Return only the first selected region."""
+    regions = regions_from_annotation(annotation)
+    return regions[0] if regions else None
 
 
 def process_video(
     input_video: str | Path,
     propainter_dir: str | Path,
     output_dir: str | Path | None = None,
-    mask_dir: str | Path | None = None,
-    custom_region: bool = False,
-    x: float = 0,
-    y: float = 0,
-    width: float = 1,
-    height: float = 1,
-    temporal_radius: float = 2,
-    chunk_size: float = 24,
-    scene_threshold: float = 0.62,
-    min_scene_length: float = 10,
-    motion_compensation: bool = True,
-    alpha_inpaint_threshold: float = 0.55,
-    analytic_confidence_min: float = 0.28,
-    residual_dilate: float = 3,
-    neighbor_length: float = 10,
-    ref_stride: float = 10,
-    resize_ratio: float = 1.0,
-    fp16: bool = False,
-    roi_padding: float = 32,
-    save_debug: bool = False,
-    propainter_python: str | Path | None = None,
+    *,
     progress_reporter: ProgressReporter | None = None,
+    cancel: CancelToken | None = None,
+    segmenter: Sam21Segmenter | None = None,
     error_factory: Callable[[str], Exception] = ValueError,
+    **settings: Any,
 ) -> tuple[str, str, str]:
-    """Run one UI request and return video path, report path, and status text."""
+    """Run one UI request and return video path, report path, and status text.
+
+    ``settings`` accepts every other option of ``build_pipeline_config``.
+    """
     try:
-        config = build_pipeline_config(
-            input_video=input_video,
-            propainter_dir=propainter_dir,
-            output_dir=output_dir,
-            mask_dir=mask_dir,
-            custom_region=custom_region,
-            x=x,
-            y=y,
-            width=width,
-            height=height,
-            temporal_radius=temporal_radius,
-            chunk_size=chunk_size,
-            scene_threshold=scene_threshold,
-            min_scene_length=min_scene_length,
-            motion_compensation=motion_compensation,
-            alpha_inpaint_threshold=alpha_inpaint_threshold,
-            analytic_confidence_min=analytic_confidence_min,
-            residual_dilate=residual_dilate,
-            neighbor_length=neighbor_length,
-            ref_stride=ref_stride,
-            resize_ratio=resize_ratio,
-            fp16=fp16,
-            roi_padding=roi_padding,
-            save_debug=save_debug,
-            propainter_python=propainter_python,
-        )
+        config = build_pipeline_config(input_video, propainter_dir, output_dir, **settings)
     except ValueError as exc:
         raise error_factory(_describe_input_error(exc)) from exc
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
     result = WatermarkRemovalPipeline(
         config,
         progress_reporter=progress_reporter,
+        cancel=cancel,
+        segmenter=segmenter,
     ).run()
     return str(result), str(config.report_path), "Processing completed successfully."
 
@@ -331,393 +313,1029 @@ def _describe_input_error(error: ValueError) -> str:
     )
 
 
+class _Handlers:
+    """Event handlers of one app. Per-tab state lives in Gradio states and UI sessions."""
+
+    def __init__(self, gr: Any, annotator: Any) -> None:
+        self.gr = gr
+        self.annotator = annotator
+        self.sessions = SessionStore()
+        self._segmenter: Sam21Segmenter | None = None
+
+    def segmenter(self, model: str) -> Sam21Segmenter:
+        """Keep one model loaded, so repeated previews are quick."""
+        if self._segmenter is None or self._segmenter.model != model:
+            if self._segmenter is not None:
+                self._segmenter.close()
+            self._segmenter = Sam21Segmenter(model)
+        return self._segmenter
+
+    # Input video and keyframe
+
+    def load_video(self, path: str | None) -> tuple[Any, ...]:
+        gr = self.gr
+        if not path:
+            return self.clear_video()
+        try:
+            info = read_video_info(path)
+            keyframe = info.frame_count // 3
+            thumbnails, selected = read_thumbnails(info, keyframe)
+            frame = read_frame_rgb(info.path, keyframe)
+        except (RuntimeError, OSError) as exc:
+            gr.Warning(f"This file could not be opened as a video. {exc}")
+            return self.clear_video()
+        return (
+            None,
+            info,
+            render_file_card(info),
+            gr.update(maximum=max(1, info.frame_count - 1), value=keyframe, interactive=True),
+            render_keyframe_total(info.frame_count),
+            gr.update(value=thumbnails, selected_index=selected),
+            {"image": frame, "boxes": []},
+            None,
+            None,
+        )
+
+    def clear_video(self) -> tuple[Any, ...]:
+        gr = self.gr
+        return (
+            None,
+            None,
+            render_file_card(None),
+            gr.update(value=0, interactive=False),
+            render_keyframe_total(None),
+            gr.update(value=[], selected_index=None),
+            None,
+            None,
+            None,
+        )
+
+    def show_keyframe(
+        self,
+        info: VideoInfo | None,
+        keyframe: float,
+        annotation: dict[str, Any] | None,
+    ) -> tuple[Any, ...]:
+        """Show another frame and keep the boxes; the mask must be confirmed again."""
+        gr = self.gr
+        if info is None:
+            return gr.skip(), gr.skip(), None, None
+        index = min(max(0, int(keyframe)), info.frame_count - 1)
+        thumbnails, selected = read_thumbnails(info, index)
+        boxes = (annotation or {}).get("boxes") or []
+        return (
+            gr.update(value=thumbnails, selected_index=selected),
+            {"image": read_frame_rgb(info.path, index), "boxes": boxes},
+            None,
+            None,
+        )
+
+    # Region and mask
+
+    def set_mode(self, mode: str, annotation: dict[str, Any] | None) -> Any:
+        single = mode == SINGLE_MODE
+        if annotation and single:
+            annotation = {**annotation, "boxes": (annotation.get("boxes") or [])[:1]}
+        return self.annotator(value=annotation, single_box=single)
+
+    def find_logo(
+        self, info: VideoInfo | None, annotation: dict[str, Any] | None, mode: str
+    ) -> tuple[Any, Any, Any]:
+        """Suggest boxes for overlays that stay in place; the user can still move them."""
+        gr = self.gr
+        if info is None or not annotation:
+            raise gr.Error("Upload a video first.")
+        regions = find_static_overlays(sample_video(Path(info.path)))
+        if not regions:
+            gr.Info(
+                "No fixed logo found. Jumping logos, subtitles and videos without camera "
+                "movement need a box drawn by hand."
+            )
+            return gr.skip(), gr.skip(), gr.skip()
+        boxes = [
+            {
+                "xmin": region.x,
+                "ymin": region.y,
+                "xmax": region.x + region.width,
+                "ymax": region.y + region.height,
+                "label": "Watermark",
+                "color": (47, 139, 255),
+            }
+            for region in (regions[:1] if mode == SINGLE_MODE else regions)
+        ]
+        return {**annotation, "boxes": boxes}, None, None
+
+    def confirm_region(
+        self,
+        info: VideoInfo | None,
+        keyframe: float,
+        annotation: dict[str, Any] | None,
+        mode: str,
+        source: str,
+        model: str,
+        opacity: float,
+    ) -> tuple[Any, Any]:
+        gr = self.gr
+        if info is None:
+            raise gr.Error("Upload a video first.")
+        regions = _selected_regions(annotation, mode)
+        if not regions:
+            raise gr.Error("Drag a box around the watermark first.")
+        frame = read_frame_rgb(info.path, int(keyframe))
+        regions = [region.clamp(info.width, info.height) for region in regions]
+        if source == SAM_SOURCE:
+            if not sam_available():
+                raise gr.Error('SAM 2.1 is not installed. Run: pip install -e ".[sam]"')
+            mask = self.segmenter(model).segment(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), regions)
+        else:
+            mask = np.zeros(frame.shape[:2], np.uint8)
+            for region in regions:
+                rows = slice(region.y, region.y + region.height)
+                mask[rows, region.x : region.x + region.width] = 255
+        return (frame, mask), blend_mask_preview(frame, mask, opacity)
+
+    @staticmethod
+    def show_mask(preview: tuple[np.ndarray, np.ndarray] | None, opacity: float) -> Any:
+        return None if preview is None else blend_mask_preview(*preview, opacity)
+
+    # Preflight and command line
+
+    def preflight(self, values: dict[str, Any]) -> tuple[Any, str, str]:
+        report = build_ui_preflight_report(
+            values["video"].path if values["video"] else None,
+            values["propainter_dir"],
+            values["output_dir"] or DEFAULT_OUTPUT_DIR,
+            propainter_python=values["propainter_python"],
+            save_debug=values["save_debug"],
+            use_sam=values["mask_source"] == SAM_SOURCE and not values["mask_dir"],
+        )
+        verdict = "All Good" if report.ready else "Needs Attention"
+        marker = "preflight-ok" if report.ready else "preflight-bad"
+        return (
+            self.gr.update(label=f"Preflight Check: {verdict}", open=not report.ready),
+            f'<span class="{marker}"></span>',
+            report.markdown,
+        )
+
+    @staticmethod
+    def command_line(values: dict[str, Any]) -> str:
+        if not values["video"]:
+            return "Upload a video to see the matching command."
+        try:
+            config = build_pipeline_config(**_run_settings(values))
+        except ValueError as exc:
+            return f"The current settings are not valid: {exc}"
+        return "watermark-remove " + subprocess.list2cmdline(config_to_args(config))
+
+    # Run
+
+    def start(
+        self, values: dict[str, Any], session_key: str | None, test: bool = False
+    ) -> Iterator[tuple[Any, ...]]:
+        """Process the video, or only a short part around the keyframe as a test."""
+        gr = self.gr
+        session = self.sessions.get(session_key)
+        problem = _missing_input(values)
+        if problem:
+            raise gr.Error(problem)
+        settings = _run_settings(values)
+        if test:
+            settings["frame_range"] = range_around_keyframe(values["video"], values["keyframe"])
+            settings["output_dir"] = Path(tempfile.mkdtemp(prefix="alpha_wm_test_"))
+        use_sam = settings["mask_source"] == "sam"
+        segmenter = self.segmenter(settings["sam_model"]) if use_sam else None
+        if not use_sam and self._segmenter is not None:
+            self._segmenter.close()
+
+        def job(report: ProgressReporter, cancel: CancelToken) -> tuple[str, str, str]:
+            return process_video(
+                progress_reporter=report, cancel=cancel, segmenter=segmenter, **settings
+            )
+
+        for snapshot in session.run(job):
+            yield self._run_outputs(snapshot, render_log(session.log), test)
+
+    def _run_outputs(self, snapshot: RunSnapshot, log: str, test: bool) -> tuple[Any, ...]:
+        gr = self.gr
+        running = snapshot.state == "running"
+        progress = render_progress(snapshot.fraction, snapshot.message, snapshot.elapsed, running)
+        buttons = (
+            gr.update(interactive=not running),
+            gr.update(interactive=not running),
+            gr.update(interactive=running),
+        )
+        if snapshot.state != "done" or snapshot.video is None or snapshot.report is None:
+            titles = {
+                "running": "Testing a short part" if test else "Processing",
+                "stopped": "Run stopped",
+                "failed": "Last run failed",
+            }
+            # Tool output can be long; the full text is in the log.
+            detail = snapshot.message.strip().splitlines()[0][:220]
+            status = render_run_status(snapshot.state, titles[snapshot.state], detail)
+            return (progress, log, status, *buttons, *[gr.skip()] * 7)
+
+        if test:
+            status = render_run_status(
+                "done",
+                "Test finished",
+                "Happy with it? Start Processing runs the whole video with the same settings.",
+            )
+            return (progress, log, status, *buttons, snapshot.video, *[gr.skip()] * 6)
+
+        rows = read_report_rows(snapshot.report)
+        output = Path(snapshot.video)
+        status = render_run_status(
+            "done",
+            "Last run completed successfully",
+            f"Output: {Path(output.parent.name, output.name)}",
+            full_detail=snapshot.video,
+        )
+        return (
+            progress,
+            log,
+            status,
+            *buttons,
+            _servable_copy(snapshot.video),
+            snapshot.video,
+            gr.update(interactive=True),
+            gr.update(interactive=True),
+            render_report_summary(rows),
+            rows,
+            gr.update(value=_servable_copy(snapshot.report), interactive=True),
+        )
+
+    def start_batch(
+        self,
+        values: dict[str, Any],
+        folder: str,
+        output: str,
+        session_key: str | None,
+    ) -> Iterator[tuple[Any, ...]]:
+        """Process a folder with the box and the settings of the Main and Settings tabs."""
+        gr = self.gr
+        problem = _missing_input(values)
+        if problem:
+            raise gr.Error(f"{problem} The batch uses the box and settings of one example video.")
+        if not str(folder or "").strip():
+            raise gr.Error("Choose a folder with videos first.")
+        source = Path(folder.strip()).expanduser()
+        try:
+            videos = find_videos(source)
+            settings = _run_settings(values)
+            settings["mask_dir"] = None  # Per-frame masks belong to a single video.
+            template = build_pipeline_config(**settings)
+        except ValueError as exc:
+            raise gr.Error(str(exc)) from exc
+        if not videos:
+            raise gr.Error("This folder contains no videos.")
+        target = Path(output.strip()).expanduser() if (output or "").strip() else source / "clean"
+        example: VideoInfo = values["video"]
+        use_sam = template.mask_source == "sam"
+        segmenter = self.segmenter(template.sam_model) if use_sam else None
+        session = self.sessions.get(session_key)
+        latest: dict[str, list[BatchItem]] = {"items": [BatchItem(video) for video in videos]}
+
+        def job(report: ProgressReporter, cancel: CancelToken) -> tuple[str, str, str]:
+            def run_one(config: PipelineConfig) -> Path:
+                return WatermarkRemovalPipeline(
+                    config, progress_reporter=report, cancel=cancel, segmenter=segmenter
+                ).run()
+
+            for items in run_batch(
+                videos,
+                target,
+                template,
+                run_one,
+                drawn_on=(example.width, example.height),
+                cancel=cancel,
+            ):
+                latest["items"] = items
+            cancel.raise_if_cancelled()
+            failed = sum(item.state == "failed" for item in latest["items"])
+            done = len(videos) - failed
+            return str(target), "", f"{done} of {len(videos)} videos finished, {failed} failed."
+
+        for snapshot in session.run(job):
+            running = snapshot.state == "running"
+            yield (
+                render_progress(snapshot.fraction, snapshot.message, snapshot.elapsed, running),
+                batch_rows(latest["items"]),
+                gr.update(interactive=not running),
+                gr.update(interactive=running),
+            )
+
+    def stop_batch(self, session_key: str | None) -> Any:
+        self.sessions.get(session_key).stop()
+        return self.gr.update(interactive=False)
+
+    def choose_batch_folder(self, current: str) -> Any:
+        return self.browse(current or str(Path.home()))
+
+    def stop(self, session_key: str | None) -> tuple[Any, str]:
+        session = self.sessions.get(session_key)
+        session.stop()
+        return self.gr.update(interactive=False), render_log(session.log)
+
+    def clear_log(self, session_key: str | None) -> str:
+        session = self.sessions.get(session_key)
+        session.log.clear()
+        return render_log(session.log)
+
+    # Desktop actions
+
+    def browse(self, current: str) -> Any:
+        try:
+            chosen = choose_folder(_output_path(current))
+        except RuntimeError as exc:
+            raise self.gr.Error(str(exc)) from exc
+        return self.gr.skip() if chosen is None else str(chosen)
+
+    def open_output(self, current: str) -> None:
+        folder = _output_path(current)
+        folder.mkdir(parents=True, exist_ok=True)
+        open_path(folder)
+
+    def play(self, result: str | None) -> None:
+        self._open_result(result, folder=False)
+
+    def open_result_folder(self, result: str | None) -> None:
+        self._open_result(result, folder=True)
+
+    def _open_result(self, result: str | None, *, folder: bool) -> None:
+        if not result or not Path(result).exists():
+            raise self.gr.Error("The output file no longer exists.")
+        open_path(Path(result).parent if folder else Path(result))
+
+
+def _output_path(value: str | None) -> Path:
+    return Path((value or "").strip() or DEFAULT_OUTPUT_DIR).expanduser().resolve()
+
+
+def range_around_keyframe(info: VideoInfo, keyframe: float) -> tuple[int, int]:
+    """Return about two seconds around the keyframe, kept inside the video."""
+    length = min(info.frame_count, max(16, round(TEST_SECONDS * info.fps)))
+    start = min(max(0, int(keyframe) - length // 2), info.frame_count - length)
+    return start, start + length
+
+
+def _selected_regions(annotation: dict[str, Any] | None, mode: str) -> list[Region]:
+    regions = regions_from_annotation(annotation)
+    return regions[:1] if mode == SINGLE_MODE else regions
+
+
+def _missing_input(values: dict[str, Any]) -> str | None:
+    if not values["video"]:
+        return "Upload a video first."
+    if not str(values["propainter_dir"] or "").strip():
+        return "Set the ProPainter directory in the Settings tab first."
+    if not values["mask_dir"] and not _selected_regions(values["annotation"], values["mode"]):
+        return "Drag a box around the watermark first."
+    return None
+
+
+def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
+    """Map the UI controls to the arguments of build_pipeline_config()."""
+    passthrough = (
+        "propainter_dir",
+        "propainter_python",
+        "mask_dir",
+        "sam_model",
+        "keyframe",
+        "temporal_radius",
+        "chunk_size",
+        "scene_threshold",
+        "min_scene_length",
+        "motion_compensation",
+        "detail_recovery",
+        "alpha_inpaint_threshold",
+        "analytic_confidence_min",
+        "residual_dilate",
+        "neighbor_length",
+        "ref_stride",
+        "resize_ratio",
+        "fp16",
+        "roi_padding",
+        "save_debug",
+    )
+    use_sam = values["mask_source"] == SAM_SOURCE and not values["mask_dir"]
+    return {
+        **{name: values[name] for name in passthrough},
+        "input_video": values["video"].path,
+        "output_dir": _output_path(values["output_dir"]),
+        "regions": _selected_regions(values["annotation"], values["mode"]),
+        "mask_source": "sam" if use_sam else "region",
+        "recovery": "analytic" if values["recovery"] == ANALYTIC_RECOVERY else "inpaint",
+    }
+
+
+def _servable_copy(path: str) -> str:
+    """Copy a result into the temp area; Gradio refuses to serve arbitrary folders."""
+    folder = Path(tempfile.mkdtemp(prefix="alpha_wm_preview_"))
+    return str(shutil.copy2(path, folder))
+
+
+def _build_input_column(gr: Any, ui: dict[str, Any]) -> None:
+    with gr.Column(elem_classes=["card"]):
+        gr.HTML(render_step(1, "Input Video"))
+        ui["upload"] = gr.File(
+            file_types=VIDEO_TYPES, show_label=False, height=122, elem_id="upload"
+        )
+        with gr.Row(elem_id="file-row"):
+            ui["file_card"] = gr.HTML(render_file_card(None))
+            ui["clear"] = gr.Button(
+                "Remove video", elem_classes=["i-close", "icon-only"], elem_id="clear-video"
+            )
+        # Outside the accordion, whose content is not rendered while it is closed.
+        ui["preflight_state"] = gr.HTML(
+            '<span class="preflight-idle"></span>', elem_classes=["state-marker"]
+        )
+        with gr.Accordion("Preflight Check: Not run yet", open=False, elem_id="preflight") as box:
+            ui["preflight_report"] = gr.Markdown(
+                "Checks the video, FFmpeg, disk space, SAM 2.1 and ProPainter."
+            )
+            ui["preflight_run"] = gr.Button("Check again", size="sm")
+        ui["preflight_box"] = box
+
+    with gr.Column(elem_classes=["card"]):
+        gr.HTML(render_step(2, "Processing Mode"))
+        ui["mode"] = gr.Radio(
+            [SINGLE_MODE, MULTIPLE_MODE],
+            value=SINGLE_MODE,
+            show_label=False,
+            container=False,
+            elem_id="mode",
+        )
+        with gr.Column(elem_classes=["divider"]):
+            ui["keyframe"] = gr.Slider(
+                0,
+                1,
+                value=0,
+                step=1,
+                label="Keyframe to Prompt",
+                interactive=False,
+                elem_id="keyframe",
+            )
+            ui["keyframe_total"] = gr.HTML(render_keyframe_total(None))
+            ui["thumbs"] = gr.Gallery(
+                columns=5,
+                show_label=False,
+                container=False,
+                allow_preview=False,
+                interactive=False,
+                buttons=[],
+                height="auto",
+                elem_id="thumbs",
+            )
+
+    with gr.Column(elem_classes=["card"], elem_id="execution"):
+        gr.HTML(render_step(4, "Execution"))
+        with gr.Row():
+            ui["start"] = gr.Button(
+                "Start Processing", variant="primary", scale=2, elem_classes=["i-play"]
+            )
+            ui["stop"] = gr.Button("Stop", scale=1, interactive=False, elem_classes=["i-stop"])
+        ui["test"] = gr.Button("Test 2 Seconds First", elem_id="test-run", elem_classes=["i-test"])
+
+    with gr.Accordion("Advanced CLI / Config", open=False, elem_classes=["card"]) as advanced:
+        ui["command"] = gr.Textbox(
+            "Upload a video to see the matching command.",
+            label="Same run on the command line",
+            lines=4,
+            max_lines=10,
+            interactive=False,
+            buttons=["copy"],
+        )
+    ui["advanced"] = advanced
+
+
+def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
+    with gr.Column(elem_classes=["card"]):
+        with gr.Row(elem_classes=["card-head"]):
+            gr.HTML(render_step(5, "Select Watermark Region"))
+            ui["find"] = gr.Button("Find Logo", size="sm", elem_classes=["i-find"])
+            ui["reset"] = gr.Button("Reset", size="sm", elem_classes=["i-reset"])
+        ui["annotation"] = annotator(
+            value=None,
+            image_type="numpy",
+            single_box=True,
+            disable_edit_boxes=True,
+            show_download_button=False,
+            show_clear_button=False,
+            show_remove_button=True,
+            boxes_alpha=0.12,
+            box_thickness=2,
+            box_selected_thickness=2,
+            box_min_size=4,
+            handle_size=9,
+            label_list=["Watermark"],
+            label_colors=["#2f8bff"],
+            use_default_label=True,
+            sources=[],
+            show_label=False,
+            container=False,
+            elem_id="region",
+        )
+        gr.Markdown(
+            "Drag the box to enclose the watermark, then click Confirm Region.  \n"
+            "You can adjust it on any keyframe.",
+            elem_classes=["hint"],
+        )
+        ui["confirm"] = gr.Button("Confirm Region", elem_id="confirm", elem_classes=["i-check"])
+        with gr.Column(elem_classes=["divider"]):
+            gr.Markdown("### SAM 2.1 Mask Preview (Keyframe)")
+            ui["mask_image"] = gr.Image(
+                show_label=False,
+                interactive=False,
+                container=False,
+                buttons=[],
+                elem_id="mask-preview",
+            )
+            ui["opacity"] = gr.Slider(
+                0,
+                100,
+                value=60,
+                step=1,
+                label="Mask Opacity",
+                elem_id="opacity",
+            )
+
+
+def _build_output_column(gr: Any, ui: dict[str, Any]) -> None:
+    with gr.Column(elem_classes=["card"]):
+        gr.HTML(render_step(6, "Output Preview", '<span class="pill">Preview (processed)</span>'))
+        ui["result"] = gr.Video(
+            show_label=False, interactive=False, container=False, buttons=[], elem_id="result"
+        )
+    with gr.Column(elem_classes=["card"]):
+        gr.HTML(render_step(7, "Progress"))
+        ui["progress"] = gr.HTML(render_progress(0.0, "Ready", 0.0, running=False))
+    with gr.Column(elem_classes=["card"], elem_id="log-card"):
+        with gr.Row(elem_classes=["card-head"]):
+            gr.HTML(render_step(8, "Log"))
+            ui["clear_log"] = gr.Button("Clear", size="sm")
+        ui["log"] = gr.HTML(render_log([]))
+
+
+def _build_footer(gr: Any, ui: dict[str, Any]) -> None:
+    with gr.Row(elem_id="footer"):
+        with gr.Column(elem_classes=["card"], elem_id="output-card"), gr.Row():
+            gr.Markdown("Output Directory", elem_classes=["footer-label"])
+            ui["output_dir"] = gr.Textbox(
+                DEFAULT_OUTPUT_DIR, show_label=False, container=False, scale=3
+            )
+            ui["browse"] = gr.Button(
+                "Browse", scale=0, min_width=110, elem_classes=["i-folder"]
+            )
+            ui["open_output"] = gr.Button("Open Output Folder", scale=1, min_width=170)
+        with gr.Column(elem_classes=["card"], elem_id="run-card"), gr.Row():
+            ui["run_status"] = gr.HTML(
+                render_run_status("idle", "No run yet", "The result appears here.")
+            )
+            ui["play"] = gr.Button(
+                "Play", scale=0, min_width=100, interactive=False, elem_classes=["i-play"]
+            )
+            ui["open_result"] = gr.Button(
+                "Open Folder", scale=0, min_width=150, interactive=False, elem_classes=["i-folder"]
+            )
+
+
+def _build_settings_tab(gr: Any, ui: dict[str, Any]) -> None:
+    stored = load_env_defaults()
+    with gr.Row(equal_height=False):
+        with gr.Column():
+            with gr.Column(elem_classes=["card", "fields"]):
+                gr.Markdown("### ProPainter")
+                ui["propainter_dir"] = gr.Textbox(
+                    label="ProPainter directory",
+                    value=stored.propainter_dir,
+                    placeholder=r"C:\Work\ProPainter",
+                )
+                ui["propainter_python"] = gr.Textbox(
+                    label="ProPainter Python executable",
+                    value=stored.propainter_python,
+                    placeholder="Leave blank to use the Python that runs this UI",
+                    info="Python of the environment where ProPainter's dependencies are installed.",
+                )
+            with gr.Column(elem_classes=["card", "fields"]):
+                gr.Markdown("### Watermark detection")
+                ui["mask_source"] = gr.Radio(
+                    [SAM_SOURCE, REGION_SOURCE],
+                    value=SAM_SOURCE if sam_available() else REGION_SOURCE,
+                    label="Mask",
+                )
+                ui["sam_model"] = gr.Dropdown(
+                    list(SAM_MODELS),
+                    value=DEFAULT_SAM_MODEL,
+                    label="SAM 2.1 model",
+                    info="Downloaded once on first use. Smaller models need less GPU memory.",
+                )
+                ui["mask_dir"] = gr.Textbox(
+                    label="Per-frame mask directory (optional)",
+                    placeholder="Your own masks, used instead of SAM 2.1 and the rectangle",
+                )
+            with gr.Column(elem_classes=["card", "fields"]):
+                gr.Markdown("### Removal")
+                ui["recovery"] = gr.Radio(
+                    [FULL_RECOVERY, ANALYTIC_RECOVERY], value=FULL_RECOVERY, label="Method"
+                )
+                ui["detail_recovery"] = gr.Checkbox(
+                    label="Recover real detail under translucent overlays",
+                    value=True,
+                    info="Computes the true picture from the opacity instead of inventing it.",
+                )
+                ui["alpha_inpaint_threshold"] = gr.Slider(
+                    0.0, 1.0, value=0.55, step=0.01, label="Alpha inpaint threshold", visible=False
+                )
+                ui["analytic_confidence_min"] = gr.Slider(
+                    0.0,
+                    1.0,
+                    value=0.28,
+                    step=0.01,
+                    label="Minimum analytic confidence",
+                    visible=False,
+                )
+                ui["motion_compensation"] = gr.Checkbox(
+                    label="Optical-flow motion compensation", value=True, visible=False
+                )
+        with gr.Column():
+            with gr.Column(elem_classes=["card", "fields"]):
+                gr.Markdown("### Quality and speed")
+                ui["preset"] = gr.Radio(
+                    ["Fast", "Balanced", "High Quality"],
+                    value="Balanced",
+                    label="Processing preset",
+                    info="Sets the values below. You can still change each of them.",
+                )
+                ui["resize_ratio"] = gr.Slider(
+                    0.25, 1.0, value=0.75, step=0.05, label="Inpainting resolution"
+                )
+                ui["neighbor_length"] = gr.Slider(
+                    1, 30, value=8, step=1, label="ProPainter neighbor length"
+                )
+                ui["ref_stride"] = gr.Slider(
+                    1, 30, value=10, step=1, label="ProPainter reference stride"
+                )
+                ui["roi_padding"] = gr.Slider(
+                    0,
+                    128,
+                    value=32,
+                    step=4,
+                    label="Area padding",
+                    info="Pixels around the mask that ProPainter sees as context.",
+                )
+                ui["residual_dilate"] = gr.Slider(
+                    0,
+                    15,
+                    value=3,
+                    step=1,
+                    label="Mask growth",
+                    info="Raise this when a thin outline of the watermark remains.",
+                )
+                ui["fp16"] = gr.Checkbox(label="Half precision (less GPU memory)", value=True)
+            with gr.Column(elem_classes=["card", "fields"]):
+                gr.Markdown("### Scenes and debugging")
+                ui["scene_threshold"] = gr.Slider(
+                    -1.0, 1.0, value=0.62, step=0.01, label="Scene-cut threshold"
+                )
+                ui["min_scene_length"] = gr.Slider(
+                    1, 120, value=10, step=1, label="Minimum scene length"
+                )
+                ui["chunk_size"] = gr.Slider(1, 96, value=24, step=1, label="Chunk size")
+                ui["temporal_radius"] = gr.Slider(0, 10, value=2, step=1, label="Temporal radius")
+                ui["save_debug"] = gr.Checkbox(label="Save debug frames", value=False)
+
+
+def _build_report_tab(gr: Any, ui: dict[str, Any]) -> None:
+    with gr.Column(elem_classes=["card"]):
+        with gr.Row(elem_classes=["card-head"]):
+            gr.Markdown("### Quality report of the last run")
+            ui["report_file"] = gr.DownloadButton("Download CSV", interactive=False, size="sm")
+        ui["report_summary"] = gr.HTML(render_report_summary([]))
+        ui["report_table"] = gr.Dataframe(
+            headers=REPORT_HEADERS, interactive=False, show_label=False, max_height=520
+        )
+
+
+def _build_batch_tab(gr: Any, ui: dict[str, Any]) -> None:
+    with gr.Column(elem_classes=["card", "fields"]):
+        gr.Markdown("### Process a whole folder")
+        gr.Markdown(
+            "Load one example video in the Main tab, draw the box and test it. "
+            "The batch then uses the same box and settings for every video in the folder. "
+            "Finished videos are skipped when you start again.",
+            elem_classes=["batch-help"],
+        )
+        with gr.Row(elem_classes=["folder-row"]):
+            ui["batch_folder"] = gr.Textbox(
+                label="Folder with videos", placeholder=r"C:\Videos\Season 1", scale=5
+            )
+            ui["batch_browse"] = gr.Button(
+                "Browse", scale=0, min_width=110, elem_classes=["i-folder"]
+            )
+        ui["batch_output"] = gr.Textbox(
+            label="Output folder (optional)", placeholder="A folder named clean next to the videos"
+        )
+        with gr.Row(elem_classes=["batch-actions"]):
+            ui["batch_start"] = gr.Button(
+                "Start Batch", variant="primary", scale=0, min_width=200, elem_classes=["i-play"]
+            )
+            ui["batch_stop"] = gr.Button(
+                "Stop", scale=0, min_width=120, interactive=False, elem_classes=["i-stop"]
+            )
+        ui["batch_progress"] = gr.HTML(render_progress(0.0, "Ready", 0.0, running=False))
+        ui["batch_table"] = gr.Dataframe(
+            headers=BATCH_HEADERS, interactive=False, show_label=False, max_height=480
+        )
+
+
+ABOUT_TEXT = """
+### How it works
+1. Upload a video and pick a frame where the watermark is easy to see.
+2. Drag a box around the watermark and click **Confirm Region**. SAM 2.1 finds its exact shape.
+3. Click **Start Processing**. SAM 2.1 tracks the mask through the whole video, ProPainter
+   rebuilds the covered area from neighbouring frames, and the original audio is restored.
+
+Only the masked pixels change. The rest of the picture stays as it was, apart from one
+high-quality encoding pass.
+
+### Good to know
+- It works on visible watermarks inside the box you select.
+- Everything runs on this computer. SAM 2.1 is downloaded once from Hugging Face.
+- Use it only on videos you own or have permission to edit.
+"""
+
+
 def build_app() -> Any:
     """Build the optional local Gradio application."""
     try:
-        import gradio as gr  # type: ignore[import-not-found]
-        from gradio_image_annotation import image_annotator  # type: ignore[import-not-found]
+        import gradio as gr  # type: ignore[import-not-found, unused-ignore]
+        from gradio_image_annotation import (  # type: ignore[import-not-found, import-untyped, unused-ignore]
+            image_annotator,
+        )
     except ImportError as exc:
         raise RuntimeError(
             'Gradio UI dependencies are not installed. Run: pip install -e ".[ui]"'
         ) from exc
 
-    def load_preview(
-        video: str | None,
-    ) -> tuple[dict[str, Any] | None, float, float, float, float, bool, str]:
-        frame = extract_preview_frame(video)
-        if frame is None:
-            return None, 0.0, 0.0, 1.0, 1.0, False, "Upload a video to begin."
-        return (
-            {"image": frame, "boxes": []},
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            False,
-            "Drag a rectangle around the watermark. You can move or resize it afterwards.",
-        )
-
-    def sync_region_from_annotation(
-        annotation: dict[str, Any] | None,
-    ) -> tuple[float, float, float, float, bool, str]:
-        region = region_from_annotation(annotation)
-        if region is None:
-            return (
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                False,
-                "Drag a rectangle around the watermark to select the processing region.",
-            )
-        return (
-            float(region.x),
-            float(region.y),
-            float(region.width),
-            float(region.height),
-            True,
-            (
-                f"Selected region: x={region.x}, y={region.y}, "
-                f"width={region.width}, height={region.height}."
-            ),
-        )
-
-    def process_with_progress(
-        input_video: str | Path,
-        propainter_dir: str | Path,
-        propainter_python: str | Path | None,
-        output_dir: str | Path | None,
-        mask_dir: str | Path | None,
-        custom_region: bool,
-        x: float,
-        y: float,
-        width: float,
-        height: float,
-        temporal_radius: float,
-        chunk_size: float,
-        scene_threshold: float,
-        min_scene_length: float,
-        motion_compensation: bool,
-        alpha_inpaint_threshold: float,
-        analytic_confidence_min: float,
-        residual_dilate: float,
-        neighbor_length: float,
-        ref_stride: float,
-        resize_ratio: float,
-        fp16: bool,
-        roi_padding: float,
-        save_debug: bool,
-        progress: Any = gr.Progress(),
-    ) -> tuple[str, str, str]:
-        def report(update: PipelineProgress) -> None:
-            progress(update.fraction, desc=update.message)
-
-        return process_video(
-            input_video=input_video,
-            propainter_dir=propainter_dir,
-            output_dir=output_dir,
-            mask_dir=mask_dir,
-            custom_region=custom_region,
-            x=x,
-            y=y,
-            width=width,
-            height=height,
-            temporal_radius=temporal_radius,
-            chunk_size=chunk_size,
-            scene_threshold=scene_threshold,
-            min_scene_length=min_scene_length,
-            motion_compensation=motion_compensation,
-            alpha_inpaint_threshold=alpha_inpaint_threshold,
-            analytic_confidence_min=analytic_confidence_min,
-            residual_dilate=residual_dilate,
-            neighbor_length=neighbor_length,
-            ref_stride=ref_stride,
-            resize_ratio=resize_ratio,
-            fp16=fp16,
-            roi_padding=roi_padding,
-            save_debug=save_debug,
-            propainter_python=propainter_python,
-            progress_reporter=report,
-            error_factory=gr.Error,
-        )
-
-    with gr.Blocks(title="Alpha-Aware Watermark") as app:
-        gr.HTML(
-            """
-            <div class="hero-card">
-              <h1>Alpha-Aware Watermark</h1>
-              <div class="hero-subtitle">
-                Scene-aware temporal watermark removal with analytic recovery and residual AI inpainting.
-              </div>
-              <div class="chips">
-                <span class="chip">Alpha-aware</span>
-                <span class="chip">Scene-aware</span>
-                <span class="chip">Optical flow</span>
-                <span class="chip">ProPainter</span>
-                <span class="chip">ROI accelerated</span>
-                <span class="chip">Local processing</span>
-              </div>
-            </div>
-            """
-        )
-
-        with gr.Tabs():
-            with gr.Tab("Process"):
-                with gr.Row(equal_height=False):
-                    with gr.Column(scale=7, elem_classes=["panel-card"]):
-                        gr.Markdown("### 1. Video and watermark region")
-                        input_video = gr.Video(label="Input video", sources=["upload"])
-                        gr.Markdown(
-                            "**Drag directly on the preview to draw the watermark rectangle.** "
-                            "Drag the box to move it or use its handles to resize it.",
-                            elem_classes=["selector-help"],
-                        )
-                        region_selector = image_annotator(
-                            value=None,
-                            image_type="numpy",
-                            single_box=True,
-                            disable_edit_boxes=True,
-                            show_download_button=False,
-                            show_clear_button=False,
-                            show_remove_button=True,
-                            boxes_alpha=0.18,
-                            box_thickness=2,
-                            box_selected_thickness=3,
-                            box_min_size=4,
-                            height=520,
-                            label="Watermark region",
-                            elem_id="watermark-selector",
-                        )
-                        selector_status = gr.Markdown(
-                            "Upload a video to select the watermark region.",
-                            elem_classes=["compact-status"],
-                        )
-
-                    with gr.Column(scale=4, elem_classes=["panel-card"]):
-                        gr.Markdown("### 2. Region and runtime")
-                        custom_region = gr.Checkbox(
-                            label="Use custom region",
-                            value=False,
-                            info="Enabled automatically when a rectangle is drawn.",
-                        )
-                        with gr.Row():
-                            x = gr.Number(label="X", value=0, precision=0)
-                            y = gr.Number(label="Y", value=0, precision=0)
-                        with gr.Row():
-                            width = gr.Number(label="Width", value=1, precision=0)
-                            height = gr.Number(label="Height", value=1, precision=0)
-
-                        propainter_dir = gr.Textbox(
-                            label="ProPainter directory",
-                            placeholder=r"C:\Work\ProPainter",
-                        )
-                        propainter_python = gr.Textbox(
-                            label="ProPainter Python executable",
-                            placeholder=(
-                                r"C:\Users\<your-username>\miniconda3\envs\propainter\python.exe "
-                                "(blank = UI Python)"
-                            ),
-                            info=(
-                                "Use the Python from the Conda/venv where ProPainter dependencies "
-                                "are installed."
-                            ),
-                        )
-                        output_dir = gr.Textbox(
-                            label="Output directory (optional)",
-                            placeholder="Defaults to the input video's directory",
-                        )
-                        mask_dir = gr.Textbox(
-                            label="Per-frame mask directory (optional)",
-                            placeholder="Leave empty to use the selected rectangle",
-                        )
-
-                        gr.Markdown("### 3. Preflight")
-                        preflight_button = gr.Button("Run preflight")
-                        preflight_status = gr.Markdown(
-                            "Preflight checks video, FFmpeg, disk space, ProPainter, and its Python environment.",
-                            elem_classes=["compact-status"],
-                        )
-                        process_button = gr.Button(
-                            "Remove watermark",
-                            variant="primary",
-                            elem_classes=["primary-action"],
-                        )
-                        status = gr.Markdown(
-                            "Ready. Processing progress appears while a run is active.",
-                            elem_classes=["compact-status"],
-                        )
-
-                with gr.Accordion("Processing settings", open=False):
-                    processing_preset = gr.Radio(
-                        choices=["Fast", "Balanced", "High Quality"],
-                        value="Balanced",
-                        label="Processing preset",
-                        info="Fast prioritizes throughput; High Quality preserves maximum detail.",
-                    )
-                    with gr.Row():
-                        temporal_radius = gr.Slider(
-                            0, 10, value=2, step=1, label="Temporal radius"
-                        )
-                        chunk_size = gr.Slider(1, 96, value=24, step=1, label="Chunk size")
-                        min_scene_length = gr.Slider(
-                            1, 120, value=10, step=1, label="Minimum scene length"
-                        )
-                    scene_threshold = gr.Slider(
-                        -1.0, 1.0, value=0.62, step=0.01, label="Scene-cut threshold"
-                    )
-                    motion_compensation = gr.Checkbox(
-                        label="Optical-flow motion compensation",
-                        value=True,
-                    )
-                    with gr.Row():
-                        alpha_inpaint_threshold = gr.Slider(
-                            0.0,
-                            1.0,
-                            value=0.55,
-                            step=0.01,
-                            label="Alpha inpaint threshold",
-                        )
-                        analytic_confidence_min = gr.Slider(
-                            0.0,
-                            1.0,
-                            value=0.28,
-                            step=0.01,
-                            label="Minimum analytic confidence",
-                        )
-                        residual_dilate = gr.Slider(
-                            0, 15, value=3, step=1, label="Residual dilation"
-                        )
-                    with gr.Row():
-                        neighbor_length = gr.Slider(
-                            1, 30, value=8, step=1, label="ProPainter neighbor length"
-                        )
-                        ref_stride = gr.Slider(
-                            1, 30, value=10, step=1, label="ProPainter reference stride"
-                        )
-                        resize_ratio = gr.Slider(
-                            0.25, 1.0, value=0.75, step=0.05, label="Resize ratio"
-                        )
-                    with gr.Row():
-                        fp16 = gr.Checkbox(label="Use FP16", value=True)
-                        roi_padding = gr.Slider(
-                            0,
-                            128,
-                            value=32,
-                            step=4,
-                            label="ROI padding",
-                            info="Extra pixels around residual masks sent to ProPainter.",
-                        )
-                        save_debug = gr.Checkbox(label="Save debug frames", value=False)
-
-                gr.Markdown("### Result")
-                with gr.Row():
-                    result_video = gr.Video(label="Processed video")
-                    report_file = gr.File(label="Quality report")
-
-            with gr.Tab("About"):
-                gr.Markdown(
-                    """
-                    ### Workflow
-                    1. Upload a video.
-                    2. Drag a rectangle around the watermark in the preview.
-                    3. Select the ProPainter directory and, when using a separate Conda/venv,
-                       its Python executable.
-                    4. Pick Fast, Balanced, or High Quality and adjust individual settings if needed.
-                    5. Run preflight, then start processing.
-
-                    ProPainter receives only the padded union of residual inpainting masks instead of
-                    full-resolution frames. The ROI result is composited back into the analytic frames
-                    before the original audio is restored.
-                    """
-                )
-
-        input_video.change(
-            fn=load_preview,
-            inputs=[input_video],
-            outputs=[
-                region_selector,
-                x,
-                y,
-                width,
-                height,
-                custom_region,
-                selector_status,
-            ],
-        )
-        region_selector.change(
-            fn=sync_region_from_annotation,
-            inputs=[region_selector],
-            outputs=[x, y, width, height, custom_region, selector_status],
-        )
-        processing_preset.change(
-            fn=preset_values,
-            inputs=[processing_preset],
-            outputs=[
-                temporal_radius,
-                chunk_size,
-                motion_compensation,
-                neighbor_length,
-                ref_stride,
-                resize_ratio,
-                fp16,
-                roi_padding,
-            ],
-        )
-        preflight_button.click(
-            fn=run_ui_preflight,
-            inputs=[
-                input_video,
-                propainter_dir,
-                propainter_python,
-                output_dir,
-                save_debug,
-            ],
-            outputs=[preflight_status],
-        )
-        process_button.click(
-            fn=process_with_progress,
-            inputs=[
-                input_video,
-                propainter_dir,
-                propainter_python,
-                output_dir,
-                mask_dir,
-                custom_region,
-                x,
-                y,
-                width,
-                height,
-                temporal_radius,
-                chunk_size,
-                scene_threshold,
-                min_scene_length,
-                motion_compensation,
-                alpha_inpaint_threshold,
-                analytic_confidence_min,
-                residual_dilate,
-                neighbor_length,
-                ref_stride,
-                resize_ratio,
-                fp16,
-                roi_padding,
-                save_debug,
-            ],
-            outputs=[result_video, report_file, status],
-        )
-
+    ui: dict[str, Any] = {}
+    with gr.Blocks(
+        title="Alpha-Aware Temporal Watermark Remover", analytics_enabled=False
+    ) as app:
+        gr.HTML(render_header(detect_gpu_name()))
+        ui["video"] = gr.State(None)
+        ui["mask_preview"] = gr.State(None)
+        ui["last_output"] = gr.State(None)
+        with gr.Tabs(elem_id="tabs"):
+            with gr.Tab("Main"):
+                with gr.Row(equal_height=False, elem_id="columns"):
+                    with gr.Column(elem_id="col-input"):
+                        _build_input_column(gr, ui)
+                    with gr.Column(elem_id="col-region"):
+                        _build_region_column(gr, image_annotator, ui)
+                    with gr.Column(elem_id="col-output"):
+                        _build_output_column(gr, ui)
+                _build_footer(gr, ui)
+            with gr.Tab("Batch", render_children=True):
+                _build_batch_tab(gr, ui)
+            with gr.Tab("Settings", render_children=True):
+                _build_settings_tab(gr, ui)
+            with gr.Tab("Quality Report", render_children=True):
+                _build_report_tab(gr, ui)
+            with gr.Tab("About"), gr.Column(elem_classes=["card", "prose-card"]):
+                gr.Markdown(ABOUT_TEXT)
+        _connect_events(gr, _Handlers(gr, image_annotator), ui)
     return app
+
+
+CONTROL_NAMES = (
+    "video",
+    "annotation",
+    "mode",
+    "keyframe",
+    "output_dir",
+    "propainter_dir",
+    "propainter_python",
+    "mask_source",
+    "sam_model",
+    "mask_dir",
+    "recovery",
+    "detail_recovery",
+    "alpha_inpaint_threshold",
+    "analytic_confidence_min",
+    "motion_compensation",
+    "resize_ratio",
+    "neighbor_length",
+    "ref_stride",
+    "roi_padding",
+    "residual_dilate",
+    "fp16",
+    "scene_threshold",
+    "min_scene_length",
+    "chunk_size",
+    "temporal_radius",
+    "save_debug",
+)
+ANALYTIC_CONTROLS = ("alpha_inpaint_threshold", "analytic_confidence_min", "motion_compensation")
+
+
+def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
+    controls = {ui[name] for name in CONTROL_NAMES}
+
+    def named(data: dict[Any, Any]) -> dict[str, Any]:
+        return {name: data[ui[name]] for name in CONTROL_NAMES}
+
+    def preflight(data: dict[Any, Any]) -> tuple[Any, str, str]:
+        return handlers.preflight(named(data))
+
+    def command_line(data: dict[Any, Any]) -> str:
+        return handlers.command_line(named(data))
+
+    # Gradio recognizes the request by its annotation, which must be the real class.
+    def start(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        yield from handlers.start(named(data), request.session_hash)
+
+    def test(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        yield from handlers.start(named(data), request.session_hash, test=True)
+
+    def start_batch(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        folder, output = data[ui["batch_folder"]], data[ui["batch_output"]]
+        yield from handlers.start_batch(named(data), folder, output, request.session_hash)
+
+    def stop_batch(request: Any) -> Any:
+        return handlers.stop_batch(request.session_hash)
+
+    def stop(request: Any) -> tuple[Any, str]:
+        return handlers.stop(request.session_hash)
+
+    def clear_log(request: Any) -> str:
+        return handlers.clear_log(request.session_hash)
+
+    def leave(request: Any) -> None:
+        handlers.sessions.discard(request.session_hash)
+
+    for handler in (start, test, start_batch, stop_batch, stop, clear_log, leave):
+        handler.__annotations__["request"] = gr.Request
+
+    def pick_thumbnail(event: Any, info: VideoInfo | None) -> Any:
+        return gr.skip() if info is None else int(event.value["caption"])
+
+    pick_thumbnail.__annotations__["event"] = gr.SelectData
+
+    video_outputs = [
+        ui[name]
+        for name in (
+            "upload",
+            "video",
+            "file_card",
+            "keyframe",
+            "keyframe_total",
+            "thumbs",
+            "annotation",
+            "mask_preview",
+            "mask_image",
+        )
+    ]
+    preflight_outputs = [ui["preflight_box"], ui["preflight_state"], ui["preflight_report"]]
+    uploaded = ui["upload"].upload(handlers.load_video, ui["upload"], video_outputs)
+    uploaded.then(preflight, controls, preflight_outputs)
+    ui["clear"].click(handlers.clear_video, None, video_outputs)
+    ui["preflight_run"].click(preflight, controls, preflight_outputs)
+
+    keyframe_inputs = [ui["video"], ui["keyframe"], ui["annotation"]]
+    keyframe_outputs = [ui["thumbs"], ui["annotation"], ui["mask_preview"], ui["mask_image"]]
+    ui["keyframe"].release(handlers.show_keyframe, keyframe_inputs, keyframe_outputs)
+    ui["thumbs"].select(pick_thumbnail, ui["video"], ui["keyframe"]).then(
+        handlers.show_keyframe, keyframe_inputs, keyframe_outputs
+    )
+
+    ui["mode"].change(
+        handlers.set_mode, [ui["mode"], ui["annotation"]], ui["annotation"]
+    )
+    ui["reset"].click(
+        lambda annotation: (
+            {**annotation, "boxes": []} if annotation else None,
+            None,
+            None,
+        ),
+        ui["annotation"],
+        [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
+    )
+    ui["find"].click(
+        handlers.find_logo,
+        [ui["video"], ui["annotation"], ui["mode"]],
+        [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
+    )
+    ui["confirm"].click(
+        handlers.confirm_region,
+        [
+            ui[name]
+            for name in (
+                "video",
+                "keyframe",
+                "annotation",
+                "mode",
+                "mask_source",
+                "sam_model",
+                "opacity",
+            )
+        ],
+        [ui["mask_preview"], ui["mask_image"]],
+        concurrency_id="gpu",
+        concurrency_limit=1,
+    )
+    ui["opacity"].release(
+        handlers.show_mask, [ui["mask_preview"], ui["opacity"]], ui["mask_image"]
+    )
+
+    run_outputs = [
+        ui[name]
+        for name in (
+            "progress",
+            "log",
+            "run_status",
+            "start",
+            "test",
+            "stop",
+            "result",
+            "last_output",
+            "play",
+            "open_result",
+            "report_summary",
+            "report_table",
+            "report_file",
+        )
+    ]
+    for button, handler in (("start", start), ("test", test)):
+        ui[button].click(
+            handler,
+            controls,
+            run_outputs,
+            concurrency_id="gpu",
+            concurrency_limit=1,
+            show_progress="hidden",
+        )
+    ui["batch_start"].click(
+        start_batch,
+        controls | {ui["batch_folder"], ui["batch_output"]},
+        [ui[name] for name in ("batch_progress", "batch_table", "batch_start", "batch_stop")],
+        concurrency_id="gpu",
+        concurrency_limit=1,
+        show_progress="hidden",
+    )
+    ui["batch_stop"].click(stop_batch, None, ui["batch_stop"], show_progress="hidden")
+    ui["batch_browse"].click(
+        handlers.choose_batch_folder, ui["batch_folder"], ui["batch_folder"]
+    )
+    ui["stop"].click(stop, None, [ui["stop"], ui["log"]], show_progress="hidden")
+    ui["clear_log"].click(clear_log, None, ui["log"], show_progress="hidden")
+    ui["advanced"].expand(command_line, controls, ui["command"])
+
+    ui["browse"].click(handlers.browse, ui["output_dir"], ui["output_dir"])
+    ui["open_output"].click(handlers.open_output, ui["output_dir"], None)
+    ui["play"].click(handlers.play, ui["last_output"], None)
+    ui["open_result"].click(handlers.open_result_folder, ui["last_output"], None)
+
+    ui["preset"].change(
+        preset_values,
+        ui["preset"],
+        [
+            ui[name]
+            for name in (
+                "temporal_radius",
+                "chunk_size",
+                "motion_compensation",
+                "neighbor_length",
+                "ref_stride",
+                "resize_ratio",
+                "fp16",
+                "roi_padding",
+            )
+        ],
+    )
+    ui["recovery"].change(
+        lambda method: [gr.update(visible=method == ANALYTIC_RECOVERY)] * len(ANALYTIC_CONTROLS),
+        ui["recovery"],
+        [ui[name] for name in ANALYTIC_CONTROLS],
+    )
 
 
 def launch_app(**launch_options: Any) -> None:
     """Launch the app with the presentation options Gradio 6 expects at launch time."""
     app = build_app()
-    import gradio as gr  # type: ignore[import-not-found]
+    import gradio as gr  # type: ignore[import-not-found, unused-ignore]
 
-    app.launch(css=APP_CSS, theme=gr.themes.Soft(), **launch_options)
+    app.launch(
+        css=APP_CSS,
+        head=APP_HEAD,
+        theme=build_theme(gr),
+        favicon_path=FAVICON,
+        **launch_options,
+    )
 
 
 def main() -> None:
-    launch_app(show_error=True)
+    launch_app(show_error=True, inbrowser=True)
 
 
 if __name__ == "__main__":

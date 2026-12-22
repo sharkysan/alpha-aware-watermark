@@ -25,14 +25,26 @@ def extract_frames(
     input_path: Path,
     output_dir: Path,
     runner: CommandRunner,
+    frame_range: tuple[int, int] | None = None,
 ) -> list[Path]:
+    """Write the video, or only the frames from start up to but not including end."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    trim: list[str] = []
+    if frame_range is not None:
+        start, end = frame_range
+        trim = [
+            "-vf",
+            f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS",
+            "-frames:v",
+            str(end - start),
+        ]
     runner.run(
         [
             "ffmpeg",
             "-y",
             "-i",
             str(input_path),
+            *trim,
             str(output_dir / "%06d.png"),
         ]
     )
@@ -69,8 +81,14 @@ def encode_frames(
             "18",
             "-preset",
             "medium",
-            "-pix_fmt",
-            "yuv420p",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             str(output_path),
         ]
     )
@@ -82,13 +100,22 @@ def mux_original_audio(
     original_video: Path,
     output_path: Path,
     runner: CommandRunner,
+    time_range: tuple[float, float] | None = None,
 ) -> None:
+    """Add the source audio without encoding the finished video a second time.
+
+    ``time_range`` is the start and the length in seconds when only a part was processed.
+    """
+    part: list[str] = []
+    if time_range is not None:
+        part = ["-ss", f"{time_range[0]:.6f}", "-t", f"{time_range[1]:.6f}"]
     runner.run(
         [
             "ffmpeg",
             "-y",
             "-i",
             str(generated_video),
+            *part,
             "-i",
             str(original_video),
             "-map",
@@ -96,14 +123,10 @@ def mux_original_audio(
             "-map",
             "1:a?",
             "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-preset",
-            "medium",
-            "-c:a",
             "copy",
-            "-shortest",
+            "-c:a",
+            # A cut between two audio packets needs new packets; a full copy does not.
+            *(["copy"] if time_range is None else ["aac", "-b:a", "192k"]),
             "-movflags",
             "+faststart",
             str(output_path),
