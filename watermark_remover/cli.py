@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
 from .batch import find_videos, run_batch
 from .models import MASK_SOURCES, RECOVERY_MODES, PipelineConfig, Region
+from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .progress import PipelineProgress
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS
@@ -40,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar=("X", "Y", "W", "H"),
         help="Watermark rectangle; repeat the option for several watermarks.",
+    )
+    parser.add_argument(
+        "--find-logo",
+        action="store_true",
+        help="Find a logo that stays in place, instead of giving its box with --region.",
     )
     parser.add_argument(
         "--mask-source",
@@ -190,6 +197,15 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     return args
 
 
+def _find_logo(video: Path) -> tuple[Region, ...]:
+    found = find_static_overlays(sample_video(video))
+    if not found:
+        raise SystemExit("No fixed logo was found. Give its box with --region X Y W H.")
+    box = found[0]
+    print(f"Logo found: --region {box.x} {box.y} {box.width} {box.height}", flush=True)
+    return (box,)
+
+
 def _run_with_progress(config: PipelineConfig) -> Path:
     last_message = ""
 
@@ -221,6 +237,10 @@ def _run_folder(folder: Path, output_dir: Path, template: PipelineConfig) -> int
 def main() -> None:
     args = build_parser().parse_args()
     config = config_from_args(args)
+    if args.find_logo:
+        if config.selected_regions or args.input.is_dir():
+            raise SystemExit("--find-logo works on one video without --region.")
+        config = replace(config, regions=_find_logo(args.input))
     if args.input.is_dir():
         if args.mask_dir is not None:
             raise SystemExit("--mask-dir belongs to one video and cannot be used with a folder.")

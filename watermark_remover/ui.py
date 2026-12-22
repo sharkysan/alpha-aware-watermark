@@ -14,6 +14,7 @@ from .batch import BatchItem, find_videos, run_batch
 from .cancellation import CancelToken
 from .cli import config_to_args
 from .models import PipelineConfig, Region
+from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .presets import preset_values
 from .progress import ProgressReporter
@@ -396,6 +397,33 @@ class _Handlers:
         if annotation and single:
             annotation = {**annotation, "boxes": (annotation.get("boxes") or [])[:1]}
         return self.annotator(value=annotation, single_box=single)
+
+    def find_logo(
+        self, info: VideoInfo | None, annotation: dict[str, Any] | None, mode: str
+    ) -> tuple[Any, Any, Any]:
+        """Suggest boxes for overlays that stay in place; the user can still move them."""
+        gr = self.gr
+        if info is None or not annotation:
+            raise gr.Error("Upload a video first.")
+        regions = find_static_overlays(sample_video(Path(info.path)))
+        if not regions:
+            gr.Info(
+                "No fixed logo found. Jumping logos, subtitles and videos without camera "
+                "movement need a box drawn by hand."
+            )
+            return gr.skip(), gr.skip(), gr.skip()
+        boxes = [
+            {
+                "xmin": region.x,
+                "ymin": region.y,
+                "xmax": region.x + region.width,
+                "ymax": region.y + region.height,
+                "label": "Watermark",
+                "color": (47, 139, 255),
+            }
+            for region in (regions[:1] if mode == SINGLE_MODE else regions)
+        ]
+        return {**annotation, "boxes": boxes}, None, None
 
     def confirm_region(
         self,
@@ -785,6 +813,7 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
     with gr.Column(elem_classes=["card"]):
         with gr.Row(elem_classes=["card-head"]):
             gr.HTML(render_step(5, "Select Watermark Region"))
+            ui["find"] = gr.Button("Find Logo", size="sm", elem_classes=["i-find"])
             ui["reset"] = gr.Button("Reset", size="sm", elem_classes=["i-reset"])
         ui["annotation"] = annotator(
             value=None,
@@ -1190,6 +1219,11 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
             None,
         ),
         ui["annotation"],
+        [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
+    )
+    ui["find"].click(
+        handlers.find_logo,
+        [ui["video"], ui["annotation"], ui["mode"]],
         [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
     )
     ui["confirm"].click(
