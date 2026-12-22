@@ -52,6 +52,7 @@ class PipelineConfig:
     sam_model: str = "large"
     keyframe: int = 0
     recovery: str = "inpaint"
+    detail_recovery: bool = True
     temporal_radius: int = 2
     chunk_size: int = 24
     scene_threshold: float = 0.62

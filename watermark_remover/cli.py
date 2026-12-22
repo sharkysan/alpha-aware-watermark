@@ -55,6 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="'analytic' tries alpha recovery first; only useful for moving or flickering marks.",
     )
 
+    parser.add_argument(
+        "--no-detail-recovery",
+        action="store_true",
+        help="Do not compute the real picture under translucent overlays; keep it inpainted.",
+    )
+
     parser.add_argument("--temporal-radius", type=int, default=2)
     parser.add_argument("--chunk-size", type=int, default=24)
     parser.add_argument("--scene-threshold", type=float, default=0.62)
@@ -110,6 +116,7 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         sam_model=args.sam_model,
         keyframe=args.keyframe,
         recovery=args.recovery,
+        detail_recovery=not args.no_detail_recovery,
         temporal_radius=args.temporal_radius,
         chunk_size=args.chunk_size,
         scene_threshold=args.scene_threshold,
@@ -148,6 +155,8 @@ def config_to_args(config: PipelineConfig) -> list[str]:
         args += ["--analytic-confidence-min", str(config.analytic_confidence_min)]
         if not config.motion_compensation:
             args.append("--no-motion-compensation")
+    if not config.detail_recovery:
+        args.append("--no-detail-recovery")
     args += ["--temporal-radius", str(config.temporal_radius)]
     args += ["--chunk-size", str(config.chunk_size)]
     args += ["--scene-threshold", str(config.scene_threshold)]

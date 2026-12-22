@@ -44,6 +44,7 @@ def test_command_shown_in_the_ui_reproduces_the_run(recovery: str) -> None:
         sam_model="small",
         keyframe=12,
         recovery=recovery,
+        detail_recovery=recovery == "analytic",
         motion_compensation=recovery != "analytic",
         resize_ratio=0.75,
         fp16=True,

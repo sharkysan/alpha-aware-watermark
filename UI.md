@@ -24,7 +24,7 @@ Gradio starts a local web application and prints its local address in the termin
 2. **Processing Mode**: choose one watermark or several regions.
 3. **Keyframe**: pick a frame where the watermark is easy to see, with the slider or the thumbnails.
 4. **Select Watermark Region**: drag a box around the watermark. The box can be moved and resized.
-5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again.
+5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again. Logos that jump are found again automatically.
 6. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
 
 Confirming is a preview. A run without it uses the same box and gives the same mask.
@@ -77,7 +77,7 @@ UI, and preflight still validates whatever ends up in them.
 
 - **ProPainter**: directory and Python executable.
 - **Watermark detection**: SAM 2.1 or the plain rectangle, the SAM 2.1 model, or a directory with your own per-frame masks, which replaces both.
-- **Removal**: inpaint the full mask (recommended), or try alpha recovery first for moving or flickering marks.
+- **Removal**: inpaint the full mask (recommended), or try alpha recovery first for moving or flickering marks. *Recover real detail under translucent overlays* computes the true picture where the overlay lets it through.
 - **Quality and speed**: presets and the individual ProPainter values. Raise *Mask growth* when a thin outline of the watermark remains.
 - **Scenes and debugging**: scene detection, chunk size and debug frames.
 

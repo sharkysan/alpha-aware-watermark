@@ -16,6 +16,7 @@ from .alpha import (
     residual_inpaint_mask,
     temporal_median,
 )
+from .alpha_recovery import fit_overlay, lasting_mask, sample_frames
 from .cancellation import CancelToken
 from .checkpoints import CheckpointStore
 from .chunks import FrameChunk, iter_scene_chunks, plan_inpaint_segments
@@ -311,10 +312,63 @@ class WatermarkRemovalPipeline:
                     work.temp / "inpainted",
                     on_progress=self._inpaint_progress(done, share, message),
                 )
+                if self.config.detail_recovery and self.config.recovery == "inpaint":
+                    self._recover_detail(frames_dir, masks_dir, result, done + share)
                 skip = segment.process_start - segment.load_start
                 kept = result[skip : skip + segment.process_length]
                 patches.append(InpaintedPatch(segment.process_start, roi, kept))
         return patches
+
+    def _recover_detail(
+        self,
+        frames_dir: Path,
+        masks_dir: Path,
+        inpainted: list[Path],
+        done: float,
+    ) -> None:
+        """Replace inpainted pixels with the real picture where the overlay lets it through."""
+        sources = sorted(frames_dir.glob("*.png"))
+        masks = [_read_image(masks_dir / path.name, cv2.IMREAD_GRAYSCALE) for path in sources]
+        found = lasting_mask(masks)
+        if found is None:
+            return
+        mask, present = found
+        rows, columns = np.where(mask)
+        # A little surrounding keeps the smoothing inside the model away from the border.
+        area = (
+            slice(max(0, int(rows.min()) - 8), int(rows.max()) + 9),
+            slice(max(0, int(columns.min()) - 8), int(columns.max()) + 9),
+        )
+        chosen = [present[position] for position in sample_frames(len(present))]
+        model = fit_overlay(
+            np.stack([_read_image(sources[index])[area] for index in chosen]),
+            np.stack([self._inpainted_like(inpainted[index], mask.shape)[area] for index in chosen]),
+            mask[area],
+        )
+        if model is None:
+            return
+        recovered = 0.0
+        for index in present:
+            self._cancel.raise_if_cancelled()
+            frame = self._inpainted_like(inpainted[index], mask.shape)
+            improved, weight = model.apply(_read_image(sources[index])[area], frame[area])
+            frame[area] = np.where(mask[area][..., None], np.rint(improved), frame[area])
+            recovered += float((weight > 0.5)[mask[area]].mean()) / len(present)
+            if not cv2.imwrite(str(inpainted[index]), frame):
+                raise RuntimeError(f"Could not write image: {inpainted[index]}")
+        self._report(
+            0.50 + 0.38 * done,
+            "recovery",
+            f"Recovered real picture detail under the overlay (opacity "
+            f"{model.typical_opacity:.0%}, {recovered:.0%} of its area)",
+        )
+
+    @staticmethod
+    def _inpainted_like(path: Path, shape: tuple[int, ...]) -> np.ndarray:
+        frame = _read_image(path)
+        if frame.shape[:2] != shape:
+            frame = cv2.resize(frame, (shape[1], shape[0]), interpolation=cv2.INTER_CUBIC)
+        return frame
 
     def _inpaint_progress(
         self,
@@ -382,7 +436,7 @@ class WatermarkRemovalPipeline:
         segmenter = self._segmenter or Sam21Segmenter(self.config.sam_model)
         message = f"Tracking watermark in both directions from frame {keyframe}"
         try:
-            reused = segmenter.track(
+            result = segmenter.track(
                 frame_paths,
                 keyframe,
                 regions,
@@ -395,8 +449,10 @@ class WatermarkRemovalPipeline:
         finally:
             segmenter.close()
         summary = f"SAM 2.1 masks ready for {total} frames"
-        if reused:
-            summary += f"; {reused} kept an earlier mask because tracking lost the watermark"
+        if result.relocated:
+            summary += f"; found the watermark again by its look in {result.relocated}"
+        if result.reused:
+            summary += f"; kept an earlier mask in {result.reused}"
         self._report(0.34, "tracking", summary)
 
     def _resolve_regions(self, width: int, height: int) -> tuple[Region, ...]:
@@ -520,3 +576,10 @@ class WatermarkRemovalPipeline:
         if self.config.motion_compensation:
             return aligned_temporal_median(observed, neighbors)
         return temporal_median([observed, *neighbors])
+
+
+def _read_image(path: Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray:
+    image = cv2.imread(str(path), flags)
+    if image is None:
+        raise RuntimeError(f"Could not read image: {path}")
+    return image

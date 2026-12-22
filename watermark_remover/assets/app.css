@@ -39,7 +39,7 @@ body, gradio-app { background: #edf1f7 !important; }
 /* App bar: header and tabs form one dark band across the window. */
 .app-header, #tabs > .tab-wrapper { margin-inline: calc(-1 * var(--gutter)); padding-inline: var(--gutter); background: var(--bar); }
 .app-header { display: flex; align-items: center; gap: var(--s2) 14px; flex-wrap: wrap; padding-block: 14px 10px; color: #fff; }
-.app-logo { width: 46px; height: 44px; flex: none; }
+.app-logo { width: 48px; height: 44px; flex: none; }
 .app-logo svg { display: block; width: 100%; height: 100%; }
 .app-title { flex: 1 1 380px; min-width: 0; }
 .app-title h1 { margin: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -.015em; color: #fff; text-wrap: balance; }

@@ -97,6 +97,7 @@ def build_pipeline_config(
     sam_model: str = DEFAULT_SAM_MODEL,
     keyframe: float = 0,
     recovery: str = "inpaint",
+    detail_recovery: bool = True,
 ) -> PipelineConfig:
     """Translate UI values into the same PipelineConfig used by the CLI."""
     input_path = Path(input_video).expanduser()
@@ -123,6 +124,7 @@ def build_pipeline_config(
         sam_model=sam_model,
         keyframe=int(keyframe),
         recovery=recovery,
+        detail_recovery=detail_recovery,
         temporal_radius=int(temporal_radius),
         chunk_size=int(chunk_size),
         scene_threshold=float(scene_threshold),
@@ -579,6 +581,7 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "scene_threshold",
         "min_scene_length",
         "motion_compensation",
+        "detail_recovery",
         "alpha_inpaint_threshold",
         "analytic_confidence_min",
         "residual_dilate",
@@ -808,6 +811,11 @@ def _build_settings_tab(gr: Any, ui: dict[str, Any]) -> None:
                 ui["recovery"] = gr.Radio(
                     [FULL_RECOVERY, ANALYTIC_RECOVERY], value=FULL_RECOVERY, label="Method"
                 )
+                ui["detail_recovery"] = gr.Checkbox(
+                    label="Recover real detail under translucent overlays",
+                    value=True,
+                    info="Computes the true picture from the opacity instead of inventing it.",
+                )
                 ui["alpha_inpaint_threshold"] = gr.Slider(
                     0.0, 1.0, value=0.55, step=0.01, label="Alpha inpaint threshold", visible=False
                 )
@@ -950,6 +958,7 @@ CONTROL_NAMES = (
     "sam_model",
     "mask_dir",
     "recovery",
+    "detail_recovery",
     "alpha_inpaint_threshold",
     "analytic_confidence_min",
     "motion_compensation",
