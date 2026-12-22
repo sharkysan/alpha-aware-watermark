@@ -106,3 +106,36 @@ def test_checkpoint_directory_requires_resume(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="checkpoint_dir"):
         config.validate()
+
+
+@pytest.mark.parametrize("name", ["...mp4", "clip.mp4", "ä ö: x.mp4".replace(":", "")])
+def test_checkpoint_folder_stays_inside_its_parent(tmp_path: Path, name: str) -> None:
+    video = tmp_path / "in" / name
+    video.parent.mkdir()
+    video.write_bytes(b"video")
+    keep = tmp_path / "keep.txt"
+    keep.write_text("important", encoding="utf-8")
+    config = _checkpoint_config(video, tmp_path / "out")
+    store = CheckpointStore(config)
+    assert store.root.resolve().parent == (tmp_path / "out" / ".alpha_wm_checkpoints").resolve()
+    store.prepare()
+    store.cleanup()
+    assert keep.exists() and video.exists() and not store.root.exists()
+
+
+def test_videos_with_equal_names_do_not_share_checkpoints(tmp_path: Path) -> None:
+    roots = set()
+    for name in ("clip.mp4", "clip.mov"):
+        (tmp_path / name).write_bytes(b"video")
+        roots.add(CheckpointStore(_checkpoint_config(tmp_path / name, tmp_path / "out")).root)
+    assert len(roots) == 2
+
+
+def _checkpoint_config(video: Path, output: Path) -> PipelineConfig:
+    return PipelineConfig(
+        input_path=video,
+        propainter_dir=video.parent,
+        output_path=output / "clean.mp4",
+        report_path=output / "report.csv",
+        resume=True,
+    )

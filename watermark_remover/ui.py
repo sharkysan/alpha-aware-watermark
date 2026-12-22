@@ -10,9 +10,11 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .batch import BatchItem, find_videos, run_batch
 from .cancellation import CancelToken
 from .cli import config_to_args
 from .models import PipelineConfig, Region
+from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .presets import preset_values
 from .progress import ProgressReporter
@@ -28,7 +30,9 @@ from .ui_media import (
 )
 from .ui_preflight import build_ui_preflight_report
 from .ui_render import (
+    BATCH_HEADERS,
     REPORT_HEADERS,
+    batch_rows,
     read_report_rows,
     render_file_card,
     render_header,
@@ -43,6 +47,7 @@ from .ui_session import RunSnapshot, SessionStore
 from .ui_theme import APP_CSS, APP_HEAD, FAVICON, build_theme
 
 DEFAULT_OUTPUT_DIR = "./outputs"
+TEST_SECONDS = 2.0
 VIDEO_TYPES = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]
 SINGLE_MODE = "Single Watermark (recommended)"
 MULTIPLE_MODE = "Multiple Regions (advanced)"
@@ -98,6 +103,7 @@ def build_pipeline_config(
     keyframe: float = 0,
     recovery: str = "inpaint",
     detail_recovery: bool = True,
+    frame_range: tuple[int, int] | None = None,
 ) -> PipelineConfig:
     """Translate UI values into the same PipelineConfig used by the CLI."""
     input_path = Path(input_video).expanduser()
@@ -123,6 +129,7 @@ def build_pipeline_config(
         mask_source=mask_source,
         sam_model=sam_model,
         keyframe=int(keyframe),
+        frame_range=frame_range,
         recovery=recovery,
         detail_recovery=detail_recovery,
         temporal_radius=int(temporal_radius),
@@ -391,6 +398,33 @@ class _Handlers:
             annotation = {**annotation, "boxes": (annotation.get("boxes") or [])[:1]}
         return self.annotator(value=annotation, single_box=single)
 
+    def find_logo(
+        self, info: VideoInfo | None, annotation: dict[str, Any] | None, mode: str
+    ) -> tuple[Any, Any, Any]:
+        """Suggest boxes for overlays that stay in place; the user can still move them."""
+        gr = self.gr
+        if info is None or not annotation:
+            raise gr.Error("Upload a video first.")
+        regions = find_static_overlays(sample_video(Path(info.path)))
+        if not regions:
+            gr.Info(
+                "No fixed logo found. Jumping logos, subtitles and videos without camera "
+                "movement need a box drawn by hand."
+            )
+            return gr.skip(), gr.skip(), gr.skip()
+        boxes = [
+            {
+                "xmin": region.x,
+                "ymin": region.y,
+                "xmax": region.x + region.width,
+                "ymax": region.y + region.height,
+                "label": "Watermark",
+                "color": (47, 139, 255),
+            }
+            for region in (regions[:1] if mode == SINGLE_MODE else regions)
+        ]
+        return {**annotation, "boxes": boxes}, None, None
+
     def confirm_region(
         self,
         info: VideoInfo | None,
@@ -455,13 +489,19 @@ class _Handlers:
 
     # Run
 
-    def start(self, values: dict[str, Any], session_key: str | None) -> Iterator[tuple[Any, ...]]:
+    def start(
+        self, values: dict[str, Any], session_key: str | None, test: bool = False
+    ) -> Iterator[tuple[Any, ...]]:
+        """Process the video, or only a short part around the keyframe as a test."""
         gr = self.gr
         session = self.sessions.get(session_key)
         problem = _missing_input(values)
         if problem:
             raise gr.Error(problem)
         settings = _run_settings(values)
+        if test:
+            settings["frame_range"] = range_around_keyframe(values["video"], values["keyframe"])
+            settings["output_dir"] = Path(tempfile.mkdtemp(prefix="alpha_wm_test_"))
         use_sam = settings["mask_source"] == "sam"
         segmenter = self.segmenter(settings["sam_model"]) if use_sam else None
         if not use_sam and self._segmenter is not None:
@@ -473,16 +513,20 @@ class _Handlers:
             )
 
         for snapshot in session.run(job):
-            yield self._run_outputs(snapshot, render_log(session.log))
+            yield self._run_outputs(snapshot, render_log(session.log), test)
 
-    def _run_outputs(self, snapshot: RunSnapshot, log: str) -> tuple[Any, ...]:
+    def _run_outputs(self, snapshot: RunSnapshot, log: str, test: bool) -> tuple[Any, ...]:
         gr = self.gr
         running = snapshot.state == "running"
         progress = render_progress(snapshot.fraction, snapshot.message, snapshot.elapsed, running)
-        buttons = (gr.update(interactive=not running), gr.update(interactive=running))
+        buttons = (
+            gr.update(interactive=not running),
+            gr.update(interactive=not running),
+            gr.update(interactive=running),
+        )
         if snapshot.state != "done" or snapshot.video is None or snapshot.report is None:
             titles = {
-                "running": "Processing",
+                "running": "Testing a short part" if test else "Processing",
                 "stopped": "Run stopped",
                 "failed": "Last run failed",
             }
@@ -490,6 +534,14 @@ class _Handlers:
             detail = snapshot.message.strip().splitlines()[0][:220]
             status = render_run_status(snapshot.state, titles[snapshot.state], detail)
             return (progress, log, status, *buttons, *[gr.skip()] * 7)
+
+        if test:
+            status = render_run_status(
+                "done",
+                "Test finished",
+                "Happy with it? Start Processing runs the whole video with the same settings.",
+            )
+            return (progress, log, status, *buttons, snapshot.video, *[gr.skip()] * 6)
 
         rows = read_report_rows(snapshot.report)
         output = Path(snapshot.video)
@@ -512,6 +564,73 @@ class _Handlers:
             rows,
             gr.update(value=_servable_copy(snapshot.report), interactive=True),
         )
+
+    def start_batch(
+        self,
+        values: dict[str, Any],
+        folder: str,
+        output: str,
+        session_key: str | None,
+    ) -> Iterator[tuple[Any, ...]]:
+        """Process a folder with the box and the settings of the Main and Settings tabs."""
+        gr = self.gr
+        problem = _missing_input(values)
+        if problem:
+            raise gr.Error(f"{problem} The batch uses the box and settings of one example video.")
+        if not str(folder or "").strip():
+            raise gr.Error("Choose a folder with videos first.")
+        source = Path(folder.strip()).expanduser()
+        try:
+            videos = find_videos(source)
+            settings = _run_settings(values)
+            settings["mask_dir"] = None  # Per-frame masks belong to a single video.
+            template = build_pipeline_config(**settings)
+        except ValueError as exc:
+            raise gr.Error(str(exc)) from exc
+        if not videos:
+            raise gr.Error("This folder contains no videos.")
+        target = Path(output.strip()).expanduser() if (output or "").strip() else source / "clean"
+        example: VideoInfo = values["video"]
+        use_sam = template.mask_source == "sam"
+        segmenter = self.segmenter(template.sam_model) if use_sam else None
+        session = self.sessions.get(session_key)
+        latest: dict[str, list[BatchItem]] = {"items": [BatchItem(video) for video in videos]}
+
+        def job(report: ProgressReporter, cancel: CancelToken) -> tuple[str, str, str]:
+            def run_one(config: PipelineConfig) -> Path:
+                return WatermarkRemovalPipeline(
+                    config, progress_reporter=report, cancel=cancel, segmenter=segmenter
+                ).run()
+
+            for items in run_batch(
+                videos,
+                target,
+                template,
+                run_one,
+                drawn_on=(example.width, example.height),
+                cancel=cancel,
+            ):
+                latest["items"] = items
+            cancel.raise_if_cancelled()
+            failed = sum(item.state == "failed" for item in latest["items"])
+            done = len(videos) - failed
+            return str(target), "", f"{done} of {len(videos)} videos finished, {failed} failed."
+
+        for snapshot in session.run(job):
+            running = snapshot.state == "running"
+            yield (
+                render_progress(snapshot.fraction, snapshot.message, snapshot.elapsed, running),
+                batch_rows(latest["items"]),
+                gr.update(interactive=not running),
+                gr.update(interactive=running),
+            )
+
+    def stop_batch(self, session_key: str | None) -> Any:
+        self.sessions.get(session_key).stop()
+        return self.gr.update(interactive=False)
+
+    def choose_batch_folder(self, current: str) -> Any:
+        return self.browse(current or str(Path.home()))
 
     def stop(self, session_key: str | None) -> tuple[Any, str]:
         session = self.sessions.get(session_key)
@@ -551,6 +670,13 @@ class _Handlers:
 
 def _output_path(value: str | None) -> Path:
     return Path((value or "").strip() or DEFAULT_OUTPUT_DIR).expanduser().resolve()
+
+
+def range_around_keyframe(info: VideoInfo, keyframe: float) -> tuple[int, int]:
+    """Return about two seconds around the keyframe, kept inside the video."""
+    length = min(info.frame_count, max(16, round(TEST_SECONDS * info.fps)))
+    start = min(max(0, int(keyframe) - length // 2), info.frame_count - length)
+    return start, start + length
 
 
 def _selected_regions(annotation: dict[str, Any] | None, mode: str) -> list[Region]:
@@ -669,6 +795,7 @@ def _build_input_column(gr: Any, ui: dict[str, Any]) -> None:
                 "Start Processing", variant="primary", scale=2, elem_classes=["i-play"]
             )
             ui["stop"] = gr.Button("Stop", scale=1, interactive=False, elem_classes=["i-stop"])
+        ui["test"] = gr.Button("Test 2 Seconds First", elem_id="test-run", elem_classes=["i-test"])
 
     with gr.Accordion("Advanced CLI / Config", open=False, elem_classes=["card"]) as advanced:
         ui["command"] = gr.Textbox(
@@ -686,6 +813,7 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
     with gr.Column(elem_classes=["card"]):
         with gr.Row(elem_classes=["card-head"]):
             gr.HTML(render_step(5, "Select Watermark Region"))
+            ui["find"] = gr.Button("Find Logo", size="sm", elem_classes=["i-find"])
             ui["reset"] = gr.Button("Reset", size="sm", elem_classes=["i-reset"])
         ui["annotation"] = annotator(
             value=None,
@@ -889,6 +1017,38 @@ def _build_report_tab(gr: Any, ui: dict[str, Any]) -> None:
         )
 
 
+def _build_batch_tab(gr: Any, ui: dict[str, Any]) -> None:
+    with gr.Column(elem_classes=["card", "fields"]):
+        gr.Markdown("### Process a whole folder")
+        gr.Markdown(
+            "Load one example video in the Main tab, draw the box and test it. "
+            "The batch then uses the same box and settings for every video in the folder. "
+            "Finished videos are skipped when you start again.",
+            elem_classes=["batch-help"],
+        )
+        with gr.Row(elem_classes=["folder-row"]):
+            ui["batch_folder"] = gr.Textbox(
+                label="Folder with videos", placeholder=r"C:\Videos\Season 1", scale=5
+            )
+            ui["batch_browse"] = gr.Button(
+                "Browse", scale=0, min_width=110, elem_classes=["i-folder"]
+            )
+        ui["batch_output"] = gr.Textbox(
+            label="Output folder (optional)", placeholder="A folder named clean next to the videos"
+        )
+        with gr.Row(elem_classes=["batch-actions"]):
+            ui["batch_start"] = gr.Button(
+                "Start Batch", variant="primary", scale=0, min_width=200, elem_classes=["i-play"]
+            )
+            ui["batch_stop"] = gr.Button(
+                "Stop", scale=0, min_width=120, interactive=False, elem_classes=["i-stop"]
+            )
+        ui["batch_progress"] = gr.HTML(render_progress(0.0, "Ready", 0.0, running=False))
+        ui["batch_table"] = gr.Dataframe(
+            headers=BATCH_HEADERS, interactive=False, show_label=False, max_height=480
+        )
+
+
 ABOUT_TEXT = """
 ### How it works
 1. Upload a video and pick a frame where the watermark is easy to see.
@@ -936,6 +1096,8 @@ def build_app() -> Any:
                     with gr.Column(elem_id="col-output"):
                         _build_output_column(gr, ui)
                 _build_footer(gr, ui)
+            with gr.Tab("Batch", render_children=True):
+                _build_batch_tab(gr, ui)
             with gr.Tab("Settings", render_children=True):
                 _build_settings_tab(gr, ui)
             with gr.Tab("Quality Report", render_children=True):
@@ -993,6 +1155,16 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
     def start(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
         yield from handlers.start(named(data), request.session_hash)
 
+    def test(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        yield from handlers.start(named(data), request.session_hash, test=True)
+
+    def start_batch(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        folder, output = data[ui["batch_folder"]], data[ui["batch_output"]]
+        yield from handlers.start_batch(named(data), folder, output, request.session_hash)
+
+    def stop_batch(request: Any) -> Any:
+        return handlers.stop_batch(request.session_hash)
+
     def stop(request: Any) -> tuple[Any, str]:
         return handlers.stop(request.session_hash)
 
@@ -1002,7 +1174,7 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
     def leave(request: Any) -> None:
         handlers.sessions.discard(request.session_hash)
 
-    for handler in (start, stop, clear_log, leave):
+    for handler in (start, test, start_batch, stop_batch, stop, clear_log, leave):
         handler.__annotations__["request"] = gr.Request
 
     def pick_thumbnail(event: Any, info: VideoInfo | None) -> Any:
@@ -1049,6 +1221,11 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
         ui["annotation"],
         [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
     )
+    ui["find"].click(
+        handlers.find_logo,
+        [ui["video"], ui["annotation"], ui["mode"]],
+        [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
+    )
     ui["confirm"].click(
         handlers.confirm_region,
         [
@@ -1071,29 +1248,44 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
         handlers.show_mask, [ui["mask_preview"], ui["opacity"]], ui["mask_image"]
     )
 
-    ui["start"].click(
-        start,
-        controls,
-        [
-            ui[name]
-            for name in (
-                "progress",
-                "log",
-                "run_status",
-                "start",
-                "stop",
-                "result",
-                "last_output",
-                "play",
-                "open_result",
-                "report_summary",
-                "report_table",
-                "report_file",
-            )
-        ],
+    run_outputs = [
+        ui[name]
+        for name in (
+            "progress",
+            "log",
+            "run_status",
+            "start",
+            "test",
+            "stop",
+            "result",
+            "last_output",
+            "play",
+            "open_result",
+            "report_summary",
+            "report_table",
+            "report_file",
+        )
+    ]
+    for button, handler in (("start", start), ("test", test)):
+        ui[button].click(
+            handler,
+            controls,
+            run_outputs,
+            concurrency_id="gpu",
+            concurrency_limit=1,
+            show_progress="hidden",
+        )
+    ui["batch_start"].click(
+        start_batch,
+        controls | {ui["batch_folder"], ui["batch_output"]},
+        [ui[name] for name in ("batch_progress", "batch_table", "batch_start", "batch_stop")],
         concurrency_id="gpu",
         concurrency_limit=1,
         show_progress="hidden",
+    )
+    ui["batch_stop"].click(stop_batch, None, ui["batch_stop"], show_progress="hidden")
+    ui["batch_browse"].click(
+        handlers.choose_batch_folder, ui["batch_folder"], ui["batch_folder"]
     )
     ui["stop"].click(stop, None, [ui["stop"], ui["log"]], show_progress="hidden")
     ui["clear_log"].click(clear_log, None, ui["log"], show_progress="hidden")

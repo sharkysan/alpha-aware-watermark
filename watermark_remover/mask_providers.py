@@ -76,6 +76,7 @@ class DirectoryMaskProvider:
 
     mask_dir: Path
     fallback: MaskProvider | None = None
+    first_frame: int = 0
 
     def get_mask(
         self,
@@ -85,7 +86,7 @@ class DirectoryMaskProvider:
     ) -> np.ndarray:
         mask = load_frame_mask(
             self.mask_dir,
-            frame_index,
+            frame_index + self.first_frame,
             frame_width,
             frame_height,
         )

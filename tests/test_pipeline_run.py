@@ -165,3 +165,33 @@ def test_resume_skips_sam_tracking_that_already_finished(config: PipelineConfig)
     WatermarkRemovalPipeline(resumable, runner=SimulatedProPainter(), segmenter=second).run()
     assert second.calls == []
     assert len(_read_video(config.output_path)) == FRAMES
+
+
+def test_only_the_chosen_part_is_processed(config: PipelineConfig) -> None:
+    sam = SimulatedSam()
+    part = _replace(config, mask_source="sam", frame_range=(3, 9), keyframe=5)
+    WatermarkRemovalPipeline(part, runner=SimulatedProPainter(), segmenter=sam).run()
+    assert sam.calls == [(2, (LOGO,))]
+    frames = _read_video(config.output_path)
+    assert len(frames) == 6
+    assert all(abs(_mean(frame, LOGO) - 90) < 6 for frame in frames)
+
+
+def test_own_masks_keep_their_numbers_in_a_part(config: PipelineConfig, tmp_path: Path) -> None:
+    masks = tmp_path / "masks"
+    masks.mkdir()
+    for index in range(FRAMES):
+        mask = np.zeros((SIZE[1], SIZE[0]), np.uint8)
+        if index >= 6:
+            mask[LOGO.y : LOGO.y + LOGO.height, LOGO.x : LOGO.x + LOGO.width] = 255
+        cv2.imwrite(str(masks / f"{index:06d}.png"), mask)
+    part = _replace(config, mask_dir=masks, frame_range=(4, 8))
+    WatermarkRemovalPipeline(part, runner=SimulatedProPainter()).run()
+    removed = [abs(_mean(frame, LOGO) - 90) < 6 for frame in _read_video(config.output_path)]
+    assert removed == [False, False, True, True]
+
+
+@pytest.mark.parametrize("frame_range", [(5, 5), (-1, 4), (8, 12)])
+def test_invalid_part_is_rejected(config: PipelineConfig, frame_range: tuple[int, int]) -> None:
+    with pytest.raises(ValueError, match="frame_range"):
+        _replace(config, mask_source="sam", frame_range=frame_range, keyframe=2).validate()

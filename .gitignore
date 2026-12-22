@@ -8,3 +8,4 @@ htmlcov/
 /.idea
 /outputs/
 .env
+.playwright-mcp/

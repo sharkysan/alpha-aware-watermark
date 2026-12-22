@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
+from .batch import find_videos, run_batch
 from .models import MASK_SOURCES, RECOVERY_MODES, PipelineConfig, Region
+from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .progress import PipelineProgress
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS
@@ -13,14 +16,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Alpha-aware temporal watermark remover."
     )
-    parser.add_argument("input", type=Path)
+    parser.add_argument("input", type=Path, help="A video, or a folder with videos.")
     parser.add_argument("--propainter", type=Path, required=True)
     parser.add_argument(
         "--propainter-python",
         type=Path,
         help="Python executable of the environment where ProPainter is installed.",
     )
-    parser.add_argument("-o", "--output", type=Path)
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="Output video; for a folder of videos, the output folder.",
+    )
     parser.add_argument("--mask-dir", type=Path)
 
     parser.add_argument("--x", type=int)
@@ -36,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Watermark rectangle; repeat the option for several watermarks.",
     )
     parser.add_argument(
+        "--find-logo",
+        action="store_true",
+        help="Find a logo that stays in place, instead of giving its box with --region.",
+    )
+    parser.add_argument(
         "--mask-source",
         choices=MASK_SOURCES,
         default="region",
@@ -47,6 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Frame the rectangles refer to; SAM 2.1 tracks from there in both directions.",
+    )
+    parser.add_argument(
+        "--frames",
+        type=int,
+        nargs=2,
+        metavar=("START", "END"),
+        help="Process only these frames, for example to test the settings on a short part.",
     )
     parser.add_argument(
         "--recovery",
@@ -115,6 +135,7 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         mask_source=args.mask_source,
         sam_model=args.sam_model,
         keyframe=args.keyframe,
+        frame_range=tuple(args.frames) if args.frames else None,
         recovery=args.recovery,
         detail_recovery=not args.no_detail_recovery,
         temporal_radius=args.temporal_radius,
@@ -149,6 +170,8 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     if config.mask_source == "sam":
         args += ["--mask-source", "sam", "--sam-model", config.sam_model]
         args += ["--keyframe", str(config.keyframe)]
+    if config.frame_range is not None:
+        args += ["--frames", *map(str, config.frame_range)]
     if config.recovery == "analytic":
         args += ["--recovery", "analytic"]
         args += ["--alpha-inpaint", str(config.alpha_inpaint_threshold)]
@@ -174,8 +197,16 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     return args
 
 
-def main() -> None:
-    config = config_from_args(build_parser().parse_args())
+def _find_logo(video: Path) -> tuple[Region, ...]:
+    found = find_static_overlays(sample_video(video))
+    if not found:
+        raise SystemExit("No fixed logo was found. Give its box with --region X Y W H.")
+    box = found[0]
+    print(f"Logo found: --region {box.x} {box.y} {box.width} {box.height}", flush=True)
+    return (box,)
+
+
+def _run_with_progress(config: PipelineConfig) -> Path:
     last_message = ""
 
     def report(update: PipelineProgress) -> None:
@@ -184,7 +215,38 @@ def main() -> None:
             print(f"[{update.fraction:4.0%}] {update.message}", flush=True)
             last_message = update.message
 
-    result = WatermarkRemovalPipeline(config, progress_reporter=report).run()
+    return WatermarkRemovalPipeline(config, progress_reporter=report).run()
+
+
+def _run_folder(folder: Path, output_dir: Path, template: PipelineConfig) -> int:
+    """Process a folder and return the number of failed videos."""
+    videos = find_videos(folder)
+    if not videos:
+        raise SystemExit(f"No videos found in {folder}")
+    items = []
+    for items in run_batch(videos, output_dir, template, _run_with_progress):
+        for number, item in enumerate(items, start=1):
+            if item.state == "running":
+                print(f"\nVideo {number} of {len(items)}: {item.source.name}", flush=True)
+    print()
+    for item in items:
+        print(f"{item.state:8} {item.source.name}  {item.message}".rstrip())
+    return sum(item.state == "failed" for item in items)
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    config = config_from_args(args)
+    if args.find_logo:
+        if config.selected_regions or args.input.is_dir():
+            raise SystemExit("--find-logo works on one video without --region.")
+        config = replace(config, regions=_find_logo(args.input))
+    if args.input.is_dir():
+        if args.mask_dir is not None:
+            raise SystemExit("--mask-dir belongs to one video and cannot be used with a folder.")
+        failed = _run_folder(args.input, args.output or args.input / "clean", config)
+        raise SystemExit(1 if failed else 0)
+    result = _run_with_progress(config)
     print(f"Done: {result}")
     print(f"Quality report: {config.report_path}")
 

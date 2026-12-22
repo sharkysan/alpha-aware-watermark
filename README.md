@@ -112,7 +112,7 @@ watermark-remove-ui
 
 <img src="docs/images/ui-main.png" alt="The main tab after a run: input and keyframe on the left, watermark region and mask in the middle, result, progress and log on the right" width="100%">
 
-Upload a video, draw a box around the overlay, confirm the mask and start. Progress and log update live, and a run can be stopped at any time. [`UI.md`](UI.md) describes every setting.
+Upload a video, click **Find Logo** or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video. The **Batch** tab processes a folder with the same box and settings. [`UI.md`](UI.md) describes every setting.
 
 ### Command line
 
@@ -128,6 +128,8 @@ watermark-remove input.mp4 \
 | Option | Purpose |
 |---|---|
 | `--region X Y W H` | Box around the overlay; repeat it for several overlays |
+| `--find-logo` | Finds a logo that stays in place, instead of `--region` |
+| `--frames START END` | Processes only this part, for example as a test |
 | `--mask-source sam` | Exact shape with SAM 2.1; the default `region` uses the whole box |
 | `--keyframe N` | Frame the box refers to |
 | `--mask-dir DIR` | Your own mask for every frame |
@@ -136,6 +138,8 @@ watermark-remove input.mp4 \
 | `--residual-dilate N` | Grows the mask when a thin outline remains |
 | `--resize-ratio R` | Lower values are faster and need less GPU memory |
 | `--resume` | Continues an interrupted run |
+
+Give a folder instead of a video to process every video in it. Finished videos are skipped when you start again, and one failed video does not stop the others.
 
 `watermark-remove --help` lists all options.
 
@@ -181,6 +185,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 - **Detail recovery needs a translucent overlay of one main colour that stays in place** for at least 8 frames while the picture behind it changes.
 - **Large overlays are harder**, because less of the background is visible in neighbouring frames.
 - **Re-detection needs a rigid overlay.** If an animated or changing overlay jumps, the mask can stay at the old place until SAM 2.1 finds it again.
+- **Finding logos automatically needs a moving picture.** Jumping logos, subtitles and still shots need a box drawn by hand, and a suggested box should be checked.
 - **The evaluation is small.** Few clips and one logo style are not a benchmark.
 
 ## Documentation

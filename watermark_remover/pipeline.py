@@ -89,6 +89,9 @@ class WatermarkRemovalPipeline:
             raise FileNotFoundError(self.config.input_path)
 
         width, height, fps, frame_count = probe_video(self.config.input_path)
+        if self.config.frame_range is not None:
+            start, end = self.config.frame_range
+            frame_count = min(end, frame_count or end) - start
         self._report(0.02, "preflight", "Checking disk space and processing prerequisites")
         self._preflight_disk_space(width, height, frame_count)
         inpainter = self._build_inpainter()
@@ -102,7 +105,12 @@ class WatermarkRemovalPipeline:
         with tempfile.TemporaryDirectory(prefix="alpha_wm_") as temp:
             work = self._workspace(Path(temp), store)
             self._report(0.04, "extracting", "Extracting source frames")
-            frame_paths = extract_frames(self.config.input_path, work.temp / "frames", self.runner)
+            frame_paths = extract_frames(
+                self.config.input_path,
+                work.temp / "frames",
+                self.runner,
+                self.config.frame_range,
+            )
             self._report(0.10, "scenes", "Detecting scenes")
             scenes = detect_scenes(
                 frame_paths,
@@ -125,6 +133,7 @@ class WatermarkRemovalPipeline:
                 self.config.input_path,
                 self.config.output_path,
                 self.runner,
+                self._time_range(fps),
             )
 
         self._report(0.99, "reporting", "Writing quality report")
@@ -138,6 +147,16 @@ class WatermarkRemovalPipeline:
         """Publish progress; every report is also a point where a stop request takes effect."""
         self._cancel.raise_if_cancelled()
         self._progress_reporter(PipelineProgress(min(1.0, fraction), stage, message))
+
+    @property
+    def _first_frame(self) -> int:
+        return self.config.frame_range[0] if self.config.frame_range is not None else 0
+
+    def _time_range(self, fps: float) -> tuple[float, float] | None:
+        if self.config.frame_range is None:
+            return None
+        start, end = self.config.frame_range
+        return start / fps, (end - start) / fps
 
     def _build_inpainter(self) -> ProPainterAdapter:
         return ProPainterAdapter(
@@ -429,7 +448,9 @@ class WatermarkRemovalPipeline:
             else MultiRegionMaskProvider(regions)
         )
         if self.config.mask_dir is not None:
-            return DirectoryMaskProvider(self.config.mask_dir, fallback=fallback)
+            return DirectoryMaskProvider(
+                self.config.mask_dir, fallback=fallback, first_frame=self._first_frame
+            )
         if self.config.mask_source == "sam":
             self._track_with_sam(frame_paths, regions, work.sam_masks)
             return DirectoryMaskProvider(work.sam_masks)
@@ -446,10 +467,10 @@ class WatermarkRemovalPipeline:
             self._report(0.35, "tracking", "Reusing checkpointed SAM 2.1 masks")
             return
 
-        keyframe = min(self.config.keyframe, total - 1)
+        keyframe = min(max(0, self.config.keyframe - self._first_frame), total - 1)
         self._report(0.15, "tracking", f"Loading SAM 2.1 ({self.config.sam_model})")
         segmenter = self._segmenter or Sam21Segmenter(self.config.sam_model)
-        message = f"Tracking watermark in both directions from frame {keyframe}"
+        message = f"Tracking watermark in both directions from frame {self.config.keyframe}"
         try:
             result = segmenter.track(
                 frame_paths,

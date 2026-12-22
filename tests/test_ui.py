@@ -372,3 +372,14 @@ def test_app_sends_no_usage_analytics(control_values, monkeypatch: pytest.Monkey
     from watermark_remover import ui
 
     assert ui.build_app().analytics_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("keyframe", "frames", "expected"),
+    [(50, 100, (25, 75)), (0, 100, (0, 50)), (99, 100, (50, 100)), (3, 20, (0, 20))],
+)
+def test_short_test_surrounds_the_keyframe(keyframe, frames, expected) -> None:
+    from watermark_remover.ui import range_around_keyframe
+
+    info = VideoInfo("clip.mp4", 640, 360, 25.0, frames, 1)
+    assert range_around_keyframe(info, keyframe) == expected

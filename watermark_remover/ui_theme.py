@@ -11,12 +11,15 @@ ASSETS = Path(__file__).parent / "assets"
 
 _ICONS = {
     "main": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 15h18M8 4v16M16 4v16"/>',
+    "batch": '<rect x="3" y="8" width="13" height="12" rx="2"/><path d="M7 8V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3"/>',
     "settings": '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>',
     "report": '<path d="M4 20V10M9 20V4M14 20v-8M19 20V7M2.5 20.5h19"/>',
     "about": '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.1"/>',
     "play": '<path d="M7 4.5v15l12-7.5z"/>',
+    "test": '<path d="M9 3v6l-5 9.500A1.700 1.700 0 0 0 5.500 21h13a1.700 1.700 0 0 0 1.500-2.500L15 9V3M7.500 3h9M7 15h10"/>',
     "stop": '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
     "check": '<path d="m4.5 12.5 5 5 10-11"/>',
+    "find": '<circle cx="10.500" cy="10.500" r="6.500"/><path d="m15.500 15.500 5 5M10.500 7.500v6M7.500 10.500h6"/>',
     "reset": '<path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/>',
     "folder": '<path d="M3 6.5A1.5 1.5 0 0 1 4.500 5H9l2 2.500h8.500A1.500 1.500 0 0 1 21 9v9a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18z"/>',
     "close": '<path d="m6 6 12 12M18 6 6 18"/>',
@@ -36,7 +39,7 @@ def _mask(name: str) -> str:
 
 def _icon_rules() -> str:
     rules = [f".i-{name}::before {{ --icon: {_mask(name)}; }}" for name in _ICONS]
-    for position, name in enumerate(("main", "settings", "report", "about"), start=1):
+    for position, name in enumerate(("main", "batch", "settings", "report", "about"), start=1):
         rules.append(
             f"#tabs > .tab-wrapper button[role=tab]:nth-of-type({position})::before "
             f"{{ --icon: {_mask(name)}; }}"

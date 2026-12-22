@@ -260,6 +260,12 @@ body, gradio-app { background: #edf1f7 !important; }
 .run-status.failed strong { color: #b42318; }
 .run-status span { font-size: 13.5px; }
 
+/* Batch */
+.batch-help .prose { max-width: 70ch; }
+.folder-row { align-items: flex-end; flex-wrap: nowrap; gap: var(--s3); }
+.folder-row > button { height: 42px; }
+.batch-actions { justify-content: flex-start; gap: var(--s3); }
+
 /* Report */
 .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--s4) var(--s6); padding: var(--s1) 0 var(--s3); }
 .stat-row div { display: grid; gap: 2px; }
@@ -301,6 +307,7 @@ body, gradio-app { background: #edf1f7 !important; }
     #col-output > :first-child { grid-row: auto; }
     /* The box is drawn after step 4 in this order, so keep Start visible on the way. */
     #execution { top: var(--s2); bottom: var(--s2); padding: var(--s2) !important; box-shadow: 0 8px 22px -6px rgb(16 24 40 / 30%); }
+    #test-run { display: none; }
     #execution > .block:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden !important; clip-path: inset(50%); }
     #output-card .row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
     #output-card .row > :nth-child(-n + 2) { grid-column: 1 / -1; }
