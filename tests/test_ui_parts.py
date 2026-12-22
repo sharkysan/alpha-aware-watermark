@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
+from watermark_remover.batch import BatchItem
 from watermark_remover.cancellation import CancelToken
 from watermark_remover.progress import PipelineProgress
 from watermark_remover.ui_media import (
@@ -17,6 +18,7 @@ from watermark_remover.ui_media import (
 )
 from watermark_remover.ui_render import (
     LogEntry,
+    batch_rows,
     format_clock,
     format_size,
     read_report_rows,
@@ -158,3 +160,11 @@ def test_leaving_the_page_stops_the_run() -> None:
     store.discard("tab")
     assert released.wait(5)
     run.close()
+
+
+def test_batch_table_shows_state_time_and_note() -> None:
+    items = [BatchItem(Path("a.mp4"), "done", 65.0, "a_alpha_clean.mp4"), BatchItem(Path("b.mp4"))]
+    assert batch_rows(items) == [
+        ["a.mp4", "Done", "00:01:05", "a_alpha_clean.mp4"],
+        ["b.mp4", "Waiting", "", ""],
+    ]

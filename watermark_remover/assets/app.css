@@ -260,6 +260,12 @@ body, gradio-app { background: #edf1f7 !important; }
 .run-status.failed strong { color: #b42318; }
 .run-status span { font-size: 13.5px; }
 
+/* Batch */
+.batch-help .prose { max-width: 70ch; }
+.folder-row { align-items: flex-end; flex-wrap: nowrap; gap: var(--s3); }
+.folder-row > button { height: 42px; }
+.batch-actions { justify-content: flex-start; gap: var(--s3); }
+
 /* Report */
 .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--s4) var(--s6); padding: var(--s1) 0 var(--s3); }
 .stat-row div { display: grid; gap: 2px; }

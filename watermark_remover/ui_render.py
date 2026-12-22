@@ -8,10 +8,13 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
+from .batch import BatchItem
 from .ui_media import VideoInfo
 from .ui_theme import LOGO_SVG
 
 REPORT_HEADERS = ["Frame", "Mask pixels", "Inpainted pixels", "Mean alpha", "Mean confidence"]
+
+BATCH_HEADERS = ["Video", "State", "Time", "Note"]
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,18 @@ def render_report_summary(rows: Sequence[Sequence[str]]) -> str:
     ]
     body = "".join(f"<div><span>{name}</span><b>{value}</b></div>" for name, value in cards)
     return f'<div class="stat-row">{body}</div>'
+
+
+def batch_rows(items: Sequence[BatchItem]) -> list[list[str]]:
+    return [
+        [
+            item.source.name,
+            item.state.capitalize(),
+            format_clock(item.seconds) if item.seconds else "",
+            item.message,
+        ]
+        for item in items
+    ]
 
 
 def read_report_rows(path: str | Path) -> list[list[str]]:

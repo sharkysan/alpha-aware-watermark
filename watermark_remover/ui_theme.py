@@ -11,6 +11,7 @@ ASSETS = Path(__file__).parent / "assets"
 
 _ICONS = {
     "main": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 15h18M8 4v16M16 4v16"/>',
+    "batch": '<rect x="3" y="8" width="13" height="12" rx="2"/><path d="M7 8V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3"/>',
     "settings": '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>',
     "report": '<path d="M4 20V10M9 20V4M14 20v-8M19 20V7M2.5 20.5h19"/>',
     "about": '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.1"/>',
@@ -37,7 +38,7 @@ def _mask(name: str) -> str:
 
 def _icon_rules() -> str:
     rules = [f".i-{name}::before {{ --icon: {_mask(name)}; }}" for name in _ICONS]
-    for position, name in enumerate(("main", "settings", "report", "about"), start=1):
+    for position, name in enumerate(("main", "batch", "settings", "report", "about"), start=1):
         rules.append(
             f"#tabs > .tab-wrapper button[role=tab]:nth-of-type({position})::before "
             f"{{ --icon: {_mask(name)}; }}"
