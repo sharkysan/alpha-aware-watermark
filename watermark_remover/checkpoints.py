@@ -115,6 +115,7 @@ def build_checkpoint_fingerprint(config: PipelineConfig) -> str:
         "mask_source": config.mask_source,
         "sam_model": config.sam_model,
         "keyframe": config.keyframe,
+        "frame_range": config.frame_range,
         "recovery": config.recovery,
         "temporal_radius": config.temporal_radius,
         "chunk_size": config.chunk_size,

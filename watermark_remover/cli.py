@@ -49,6 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Frame the rectangles refer to; SAM 2.1 tracks from there in both directions.",
     )
     parser.add_argument(
+        "--frames",
+        type=int,
+        nargs=2,
+        metavar=("START", "END"),
+        help="Process only these frames, for example to test the settings on a short part.",
+    )
+    parser.add_argument(
         "--recovery",
         choices=RECOVERY_MODES,
         default="inpaint",
@@ -115,6 +122,7 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         mask_source=args.mask_source,
         sam_model=args.sam_model,
         keyframe=args.keyframe,
+        frame_range=tuple(args.frames) if args.frames else None,
         recovery=args.recovery,
         detail_recovery=not args.no_detail_recovery,
         temporal_radius=args.temporal_radius,
@@ -149,6 +157,8 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     if config.mask_source == "sam":
         args += ["--mask-source", "sam", "--sam-model", config.sam_model]
         args += ["--keyframe", str(config.keyframe)]
+    if config.frame_range is not None:
+        args += ["--frames", *map(str, config.frame_range)]
     if config.recovery == "analytic":
         args += ["--recovery", "analytic"]
         args += ["--alpha-inpaint", str(config.alpha_inpaint_threshold)]

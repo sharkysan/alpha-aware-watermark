@@ -51,6 +51,7 @@ class PipelineConfig:
     mask_source: str = "region"
     sam_model: str = "large"
     keyframe: int = 0
+    frame_range: tuple[int, int] | None = None
     recovery: str = "inpaint"
     detail_recovery: bool = True
     temporal_radius: int = 2
@@ -82,6 +83,12 @@ class PipelineConfig:
             raise ValueError(f"recovery must be one of: {', '.join(RECOVERY_MODES)}")
         if self.keyframe < 0:
             raise ValueError("keyframe must be >= 0")
+        if self.frame_range is not None:
+            start, end = self.frame_range
+            if not 0 <= start < end:
+                raise ValueError("frame_range must be a start frame before an end frame")
+            if self.mask_source == "sam" and not start <= self.keyframe < end:
+                raise ValueError("keyframe must be inside frame_range")
         if self.propainter_python is not None and not self.propainter_python.is_file():
             raise ValueError(
                 f"propainter_python must point to an existing executable file: "

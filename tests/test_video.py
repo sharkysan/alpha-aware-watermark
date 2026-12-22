@@ -27,3 +27,11 @@ def test_extract_frames_uses_ffmpeg9_compatible_arguments(tmp_path: Path) -> Non
     assert command[:4] == ["ffmpeg", "-y", "-i", str(input_path)]
     assert "-vsync" not in command
     assert command[-1] == str(output_dir / "%06d.png")
+
+
+def test_extract_frames_can_be_limited_to_a_part(tmp_path: Path) -> None:
+    runner = ExtractRunner()
+    extract_frames(tmp_path / "input.mp4", tmp_path / "frames", runner, frame_range=(40, 90))
+    command = runner.calls[0]
+    assert "trim=start_frame=40:end_frame=90,setpts=PTS-STARTPTS" in command
+    assert command[command.index("-frames:v") + 1] == "50"
