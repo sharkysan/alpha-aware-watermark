@@ -8,6 +8,10 @@ Version 2.0.0 removes static watermarks completely, tracks their exact shape wit
 
 Earlier versions compared each frame with its neighbours to estimate the watermark. A static watermark looks the same in every neighbour, so most of it stayed in the picture. The full watermark mask now goes to ProPainter by default.
 
+### Real detail under translucent overlays
+
+Under a translucent logo, the real picture is still there, only mixed with the logo's colour. The program now estimates colour and opacity from the video itself and reverses the mixture, so the real texture returns. It checks itself and keeps the inpainted result where it would not help, for example under opaque subtitles. Turn it off with `--no-detail-recovery` or in the Settings tab.
+
 ### SAM 2.1 tracking
 
 Draw one box on one frame. SAM 2.1 finds the exact shape and follows it forwards and backwards, including logos that jump or move and subtitles that change.
@@ -20,7 +24,7 @@ watermark-remove input.mp4 \
   --keyframe 120
 ```
 
-When tracking loses the watermark, the last good mask stays in use and the log says so.
+When SAM 2.1 loses the watermark, for example at a jump in front of a busy background, the program finds it again by its look. If that fails too, the last good mask stays in use. The log reports both cases.
 
 ### Better picture quality
 
@@ -37,9 +41,13 @@ Repeat `--region X Y W H` for several watermarks. Distant ones are processed in 
 
 New logo, keyframe selection, mask preview, live progress and log, a Stop button that also ends ProPainter, and a layout that adapts from wide screens to phones. Results go to `./outputs` and never overwrite earlier ones.
 
-### Sample videos and demo
+### Evaluation, sample videos and demo
 
-`tests/samples` contains synthetic clips with static, jumping and moving logos, two logos and subtitles. The README shows before-and-after animations.
+`tools/evaluate.py` compares a result with the known original (MAE, PSNR, SSIM and flicker). The README shows results on real footage and a comparison with other methods. `tests/samples` contains synthetic clips for the tests.
+
+### Clearer errors
+
+When a run fails because the computer ran out of memory, the message says so and suggests what to do.
 
 ## Changes that affect existing scripts
 
@@ -59,6 +67,6 @@ New logo, keyframe selection, mask preview, live progress and log, a Stop button
 
 ## Known limitations
 
-- The measurements in the README come from synthetic clips. Real footage with fine detail is harder.
-- If SAM 2.1 loses the watermark exactly when it jumps, the mask stays at the old place until SAM finds it again.
+- Under opaque overlays the picture is reconstructed. Fine texture is plausible but not identical to the original, and fast motion behind the watermark can look slightly soft.
+- An animated or changing watermark that jumps can stay visible until SAM 2.1 finds it again.
 - ProPainter's licence allows non-commercial use only.

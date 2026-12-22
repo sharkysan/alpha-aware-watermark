@@ -1,0 +1,102 @@
+# Architecture
+
+How the pipeline is built and how it uses memory, disk and checkpoints. For the method and its evaluation, see the [README](../README.md).
+
+## Disk-space preflight
+
+Before processing, the pipeline estimates scratch and destination requirements. The estimate accounts for materialized source/intermediate frames, optional debug output and a conservative output reserve.
+
+Shared filesystems are accounted for as shared capacity, preventing scratch and output requirements from being double-counted independently when they consume the same disk.
+
+If capacity is insufficient, the run fails early with required and available space reported in human-readable units instead of failing late after extraction or inference.
+
+## Resumable checkpoints
+
+With `--resume`, completed analytic/residual chunks are persisted beneath the output directory by default and reused when the same input, masks/region and relevant processing settings are detected again.
+
+Checkpoint state is fingerprinted and incomplete outputs are rejected. After a fully successful run, the per-input checkpoint data is removed automatically.
+
+SAM 2.1 masks and the prepared frames are checkpointed. Source-frame extraction and the final ProPainter pass are repeated after restart.
+
+## Mask providers
+
+Mask acquisition is separated from orchestration:
+
+```text
+MaskProvider
+├── RegionMaskProvider
+├── MultiRegionMaskProvider
+└── DirectoryMaskProvider      # your own masks, or the ones SAM 2.1 wrote
+```
+
+`DirectoryMaskProvider` can fall back to a region mask when a per-frame mask is missing.
+
+## Memory characteristics
+
+For each scene chunk the pipeline loads approximately:
+
+```text
+process frames + left temporal overlap + right temporal overlap
+```
+
+For example, a chunk size of 24 with temporal radius 2 loads roughly 28 decoded frames for a normal interior chunk. RAM use therefore scales with chunk size rather than total video duration. SAM 2.1 works in windows of 160 frames, and ProPainter runs on segments sized to the watermark area, so long videos do not need more GPU memory than short ones.
+
+## Quality report
+
+Each successful run produces a CSV containing frame index, support-mask pixel count, residual inpainting pixel count, mean estimated alpha, mean analytic confidence and residual fraction.
+
+## Package structure
+
+```text
+watermark_remover/
+├── assets/             # logo, stylesheet and typeface of the UI
+├── alpha.py            # alpha estimation and inverse compositing
+├── alpha_recovery.py   # real picture under translucent overlays
+├── cancellation.py     # stop signal for running jobs
+├── checkpoints.py      # resumable analytic/residual chunk checkpoints
+├── chunks.py           # bounded scene chunk planning
+├── cli.py              # CLI argument handling
+├── disk.py             # disk-space estimation and preflight
+├── infra.py            # subprocess + ProPainter adapter
+├── mask_providers.py   # MaskProvider strategies
+├── masks.py            # mask primitives
+├── models.py           # typed configuration/value objects
+├── motion.py           # optical-flow alignment
+├── overlay_locator.py  # finds a lost overlay again by its look
+├── pipeline.py         # orchestration
+├── ports.py            # protocols
+├── progress.py         # structured progress events/reporters
+├── reporting.py        # CSV quality reporting
+├── sam21.py            # SAM 2.1 segmentation and tracking
+├── scenes.py           # hard scene-cut detection
+├── settings.py         # ProPainter paths from .env
+├── ui.py               # optional Gradio UI
+├── ui_desktop.py       # folder dialog, opening files, GPU name
+├── ui_media.py         # preview frames, thumbnails and mask overlay
+├── ui_preflight.py     # UI readiness/preflight reporting
+├── ui_render.py        # HTML fragments of the UI
+├── ui_session.py       # background runs, live log and Stop
+├── ui_theme.py         # stylesheet and theme
+└── video.py            # probing, extraction and audio muxing
+```
+
+## Tests and quality checks
+
+```bash
+pytest
+pytest --cov=watermark_remover --cov-report=term-missing
+ruff check .
+mypy watermark_remover
+```
+
+The suite covers alpha math, residual masks, chunk/scene isolation, optical flow, mask providers, reporting, ProPainter adapter validation, pipeline temporal windows, disk preflight, resumable checkpoints, UI preflight, interactive region selection and progress delegation. Synthetic clips in `tests/samples` cover static, jumping and moving logos, two logos and subtitles.
+
+The tests need no GPU. To also run the real SAM 2.1 and ProPainter on the clips, set `WATERMARK_GPU_TESTS=1`, `WATERMARK_PROPAINTER_DIR` and `WATERMARK_PROPAINTER_PYTHON`, then run `pytest tests/test_samples.py`.
+
+## Continuous integration and security
+
+Every push to `main` and pull request is checked with dependency consistency, Ruff, mypy, tests on Python 3.10 and 3.13, branch coverage, Bandit, pip-audit, package build/metadata checks and CodeQL. Dependabot monitors Python dependencies and GitHub Actions.
+
+## Remaining improvements
+
+Useful next steps include checkpointing frame extraction and the final ProPainter phase, structured run manifests/logging, GPU integration tests, and container/lockfile reproducibility.
