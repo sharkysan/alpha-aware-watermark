@@ -75,11 +75,12 @@ In practice both are unknown, and the equation becomes unstable as $\alpha$ appr
 
 $$\alpha(x) = \frac{\sum_t (O_t - \hat{B}_t) \cdot (F - \hat{B}_t)}{\sum_t \lVert F - \hat{B}_t \rVert^2}$$
 
-   Solving the first equation for $B$ gives the real picture $\tilde{B}_t$. Both steps repeat three times with the improved picture as the new guess. The final value is a Wiener-weighted mix
+Solving the first equation for $B$ gives the real picture $\tilde{B}_t$. Both steps repeat three times with the improved picture as the new guess. The final value is a Wiener-weighted mix
 
-$$B^{*}_t = \hat{B}_t + g_t \, (\tilde{B}_t - \hat{B}_t), \qquad g_t = \frac{\max(0,\; P_t - \sigma_t^2)}{P_t}$$
+$$B^{*}_t = \hat{B}_t + g_t (\tilde{B}_t - \hat{B}_t) \quad \text{with} \quad g_t = \frac{\max(0, P_t - \sigma_t^2)}{P_t}$$
 
-   where $P_t$ is the local power of the correction and $\sigma_t$ the compression noise amplified by $1 / (1 - \alpha)$. The mix keeps the inpainted pixel wherever the solution would only add noise. If the model explains less than 70% of the visible overlay, as with opaque text, the step is skipped.
+where $P_t$ is the local power of the correction and $\sigma_t$ the compression noise amplified by $1 / (1 - \alpha)$. The mix keeps the inpainted pixel wherever the solution would only add noise. If the model explains less than 70% of the visible overlay, as with opaque text, the step is skipped.
+
 6. **Compositing.** The result replaces only the masked pixels, with a feathered weight $w_t$ that is 1 inside the mask:
 
 $$R_t = w_t B^{*}_t + (1 - w_t) O_t$$
