@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -137,7 +138,11 @@ def _checkpoint_root(config: PipelineConfig) -> Path:
         if config.checkpoint_dir is not None
         else config.output_path.parent / ".alpha_wm_checkpoints"
     )
-    return parent / config.input_path.stem
+    # The hash keeps videos with equal names apart, and the name can never leave the parent.
+    source = str(config.input_path.expanduser().resolve())
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:10]
+    readable = re.sub(r"[^\w-]+", "_", config.input_path.stem).strip("_")[:60] or "video"
+    return parent / f"{readable}_{digest}"
 
 
 def _mask_directory_identity(mask_dir: Path | None) -> list[dict[str, int | str]] | None:

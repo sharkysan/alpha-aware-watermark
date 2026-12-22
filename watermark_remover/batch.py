@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -36,8 +37,20 @@ def find_videos(folder: Path) -> list[Path]:
         for path in folder.iterdir()
         if path.is_file()
         and path.suffix.lower() in VIDEO_SUFFIXES
+        and path.stem.strip(".")
         and not path.stem.endswith(RESULT_SUFFIX)
     )
+
+
+def result_names(videos: Sequence[Path]) -> dict[Path, str]:
+    """Return a result name for every video; equal names keep their file type in it."""
+    counts = Counter(video.stem.lower() for video in videos)
+    return {
+        video: video.stem
+        if counts[video.stem.lower()] == 1
+        else f"{video.stem}_{video.suffix[1:].lower()}"
+        for video in videos
+    }
 
 
 def scale_regions(
@@ -64,7 +77,11 @@ def scale_regions(
 
 
 def config_for(
-    video: Path, output_dir: Path, template: PipelineConfig, drawn_on: tuple[int, int] | None
+    video: Path,
+    output_dir: Path,
+    template: PipelineConfig,
+    drawn_on: tuple[int, int] | None,
+    name: str,
 ) -> PipelineConfig:
     """Apply the template's settings to one video."""
     width, height, _, frame_count = probe_video(video)
@@ -74,8 +91,8 @@ def config_for(
     return replace(
         template,
         input_path=video,
-        output_path=output_dir / f"{video.stem}{RESULT_SUFFIX}.mp4",
-        report_path=output_dir / f"{video.stem}_alpha_quality.csv",
+        output_path=output_dir / f"{name}{RESULT_SUFFIX}.mp4",
+        report_path=output_dir / f"{name}_alpha_quality.csv",
         region=None,
         regions=regions,
         keyframe=min(template.keyframe, max(0, frame_count - 1)),
@@ -98,6 +115,7 @@ def run_batch(
     """
     token = cancel or CancelToken()
     items = [BatchItem(video) for video in videos]
+    names = result_names(videos)
     output_dir.mkdir(parents=True, exist_ok=True)
     for index, video in enumerate(videos):
         if token.cancelled:
@@ -108,7 +126,7 @@ def run_batch(
         items[index] = replace(items[index], state="running")
         yield list(items)
         try:
-            config = config_for(video, output_dir, template, drawn_on)
+            config = config_for(video, output_dir, template, drawn_on, names[video])
             if config.output_path.exists():
                 items[index] = BatchItem(video, "done", 0.0, "Result already exists")
                 yield list(items)

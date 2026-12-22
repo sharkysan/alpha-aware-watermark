@@ -37,7 +37,7 @@ def _save(config: PipelineConfig) -> Path:
 
 
 def test_only_source_videos_are_found(tmp_path: Path) -> None:
-    for name in ("b.mp4", "a.MOV", "a_alpha_clean.mp4", "notes.txt"):
+    for name in ("b.mp4", "a.MOV", "a_alpha_clean.mp4", "notes.txt", "...mp4"):
         (tmp_path / name).write_bytes(b"")
     assert [path.name for path in find_videos(tmp_path)] == ["a.MOV", "b.mp4"]
     with pytest.raises(ValueError, match="does not exist"):
@@ -97,3 +97,12 @@ def test_stop_ends_the_batch(tmp_path: Path) -> None:
 
     final = list(run_batch(videos, tmp_path / "out", _template(tmp_path), run, cancel=token))[-1]
     assert [item.state for item in final] == ["stopped", "stopped"]
+
+
+def test_equal_names_with_different_types_get_their_own_results(tmp_path: Path) -> None:
+    videos = [_video(tmp_path / "clip.avi"), _video(tmp_path / "clip.mkv")]
+    final = list(run_batch(videos, tmp_path / "out", _template(tmp_path), _save))[-1]
+    assert [item.message for item in final] == [
+        "clip_avi_alpha_clean.mp4",
+        "clip_mkv_alpha_clean.mp4",
+    ]

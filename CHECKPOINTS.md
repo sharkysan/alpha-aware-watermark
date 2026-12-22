@@ -11,7 +11,7 @@ watermark-remove input.mp4 \
 Completed analytic/residual chunks are written beneath:
 
 ```text
-<output-directory>/.alpha_wm_checkpoints/<input-stem>/
+<output-directory>/.alpha_wm_checkpoints/<video name>_<hash of its path>/
 ```
 
 If a run is interrupted, launching the same command again re-extracts the source frames but skips analytic processing for chunks whose checkpoint records and output files are complete.
@@ -25,7 +25,7 @@ watermark-remove input.mp4 \
   --checkpoint-dir /fast/local/checkpoints
 ```
 
-The pipeline creates a dedicated `<input-stem>` child inside that parent. It never removes the parent directory itself.
+The pipeline creates a dedicated child folder for each video inside that parent. It never removes the parent directory itself.
 
 ## Safety and invalidation
 
