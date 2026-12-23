@@ -9,6 +9,7 @@ from html import escape
 from pathlib import Path
 
 from .batch import BatchItem
+from .time_ranges import format_time
 from .ui_media import VideoInfo
 from .ui_theme import LOGO_SVG
 
@@ -65,9 +66,18 @@ def render_file_card(info: VideoInfo | None) -> str:
     )
 
 
-def render_keyframe_total(frame_count: int | None) -> str:
-    """Append the last frame number to the slider's own number field."""
-    text = f"/ {max(0, frame_count - 1)}" if frame_count else "/ –"
+def render_mask_title(corrected: bool) -> str:
+    pill = '<span class="pill">Corrected</span>' if corrected else ""
+    return f'<div class="title-row"><h3>SAM 2.1 Mask Preview (Keyframe)</h3>{pill}</div>'
+
+
+def render_keyframe_total(info: VideoInfo | None, keyframe: int = 0) -> str:
+    """Append the last frame number and the keyframe's time to the slider's number field."""
+    text = "/ –"
+    if info is not None:
+        text = f"/ {max(0, info.frame_count - 1)}"
+        if info.fps > 0:
+            text += f" at {format_time(round(keyframe / info.fps, 2))}"
     return f'<style>#keyframe .head::after {{ content: "{text}"; }}</style>'
 
 

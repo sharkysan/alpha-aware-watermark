@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,16 @@ from .presets import preset_values
 from .progress import ProgressReporter
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS, Sam21Segmenter, sam_available
 from .settings import load_env_defaults
+from .time_ranges import TimeRange, frames_in_ranges, parse_time_ranges
 from .ui_desktop import choose_folder, detect_gpu_name, open_path
 from .ui_media import (
+    PAINT_COLOR,
+    PAINT_OPACITY,
+    MaskPreview,
     VideoInfo,
     blend_mask_preview,
+    corrected_mask,
+    editor_value,
     read_frame_rgb,
     read_thumbnails,
     read_video_info,
@@ -38,6 +45,7 @@ from .ui_render import (
     render_header,
     render_keyframe_total,
     render_log,
+    render_mask_title,
     render_progress,
     render_report_summary,
     render_run_status,
@@ -104,6 +112,8 @@ def build_pipeline_config(
     recovery: str = "inpaint",
     detail_recovery: bool = True,
     frame_range: tuple[int, int] | None = None,
+    key_mask: str | Path | None = None,
+    time_ranges: Sequence[TimeRange] = (),
 ) -> PipelineConfig:
     """Translate UI values into the same PipelineConfig used by the CLI."""
     input_path = Path(input_video).expanduser()
@@ -124,12 +134,14 @@ def build_pipeline_config(
         report_path=report_path,
         propainter_python=_optional_path(propainter_python),
         mask_dir=_optional_path(mask_dir),
+        key_mask=_optional_path(key_mask),
         region=region,
         regions=tuple(regions),
         mask_source=mask_source,
         sam_model=sam_model,
         keyframe=int(keyframe),
         frame_range=frame_range,
+        time_ranges=tuple(time_ranges),
         recovery=recovery,
         detail_recovery=detail_recovery,
         temporal_radius=int(temporal_radius),
@@ -349,11 +361,12 @@ class _Handlers:
             info,
             render_file_card(info),
             gr.update(maximum=max(1, info.frame_count - 1), value=keyframe, interactive=True),
-            render_keyframe_total(info.frame_count),
+            render_keyframe_total(info, keyframe),
             gr.update(value=thumbnails, selected_index=selected),
             {"image": frame, "boxes": []},
             None,
             None,
+            "",
         )
 
     def clear_video(self) -> tuple[Any, ...]:
@@ -368,6 +381,7 @@ class _Handlers:
             None,
             None,
             None,
+            "",
         )
 
     def show_keyframe(
@@ -379,7 +393,7 @@ class _Handlers:
         """Show another frame and keep the boxes; the mask must be confirmed again."""
         gr = self.gr
         if info is None:
-            return gr.skip(), gr.skip(), None, None
+            return gr.skip(), gr.skip(), None, None, gr.skip()
         index = min(max(0, int(keyframe)), info.frame_count - 1)
         thumbnails, selected = read_thumbnails(info, index)
         boxes = (annotation or {}).get("boxes") or []
@@ -388,6 +402,7 @@ class _Handlers:
             {"image": read_frame_rgb(info.path, index), "boxes": boxes},
             None,
             None,
+            render_keyframe_total(info, index),
         )
 
     # Region and mask
@@ -438,11 +453,11 @@ class _Handlers:
         gr = self.gr
         if info is None:
             raise gr.Error("Upload a video first.")
-        regions = _selected_regions(annotation, mode)
-        if not regions:
+        selected = _selected_regions(annotation, mode)
+        if not selected:
             raise gr.Error("Drag a box around the watermark first.")
         frame = read_frame_rgb(info.path, int(keyframe))
-        regions = [region.clamp(info.width, info.height) for region in regions]
+        regions = [region.clamp(info.width, info.height) for region in selected]
         if source == SAM_SOURCE:
             if not sam_available():
                 raise gr.Error('SAM 2.1 is not installed. Run: pip install -e ".[sam]"')
@@ -452,11 +467,56 @@ class _Handlers:
             for region in regions:
                 rows = slice(region.y, region.y + region.height)
                 mask[rows, region.x : region.x + region.width] = 255
-        return (frame, mask), blend_mask_preview(frame, mask, opacity)
+        preview = MaskPreview(frame, mask, int(keyframe), tuple(selected))
+        return preview, self.show_mask(preview, opacity)
 
     @staticmethod
-    def show_mask(preview: tuple[np.ndarray, np.ndarray] | None, opacity: float) -> Any:
-        return None if preview is None else blend_mask_preview(*preview, opacity)
+    def show_mask(preview: MaskPreview | None, opacity: float) -> Any:
+        if preview is None:
+            return None
+        return blend_mask_preview(preview.frame, preview.mask, opacity)
+
+    # Mask correction by hand
+
+    def describe_mask(self, preview: MaskPreview | None) -> tuple[Any, ...]:
+        """Show the finished mask, and offer the correction as soon as there is one."""
+        corrected = preview is not None and preview.file is not None
+        return (render_mask_title(corrected), *self.close_editor(preview))
+
+    def close_editor(self, preview: MaskPreview | None) -> tuple[Any, ...]:
+        gr = self.gr
+        return (
+            gr.update(visible=True, interactive=preview is not None),
+            gr.update(visible=True),
+            gr.update(visible=False),
+        )
+
+    def open_editor(self, preview: MaskPreview | None) -> tuple[Any, ...]:
+        gr = self.gr
+        if preview is None:
+            raise gr.Error("Confirm the region first.")
+        return (
+            editor_value(preview),
+            gr.update(visible=False),
+            gr.update(visible=False),
+            gr.update(visible=True),
+        )
+
+    def apply_correction(
+        self, preview: MaskPreview | None, drawing: dict[str, Any] | None, opacity: float
+    ) -> tuple[Any, Any]:
+        """Keep the painted mask and save it as the image that the run will use."""
+        gr = self.gr
+        if preview is None:
+            raise gr.Error("Confirm the region first.")
+        mask = corrected_mask(preview, drawing)
+        if not mask.any():
+            raise gr.Error("The mask is empty. Paint over the watermark first.")
+        file = Path(tempfile.mkdtemp(prefix="alpha_wm_mask_")) / "keyframe_mask.png"
+        if not cv2.imwrite(str(file), mask):
+            raise gr.Error(f"The mask could not be saved to {file}.")
+        result = replace(preview, mask=mask, file=str(file))
+        return result, self.show_mask(result, opacity)
 
     # Preflight and command line
 
@@ -500,7 +560,11 @@ class _Handlers:
             raise gr.Error(problem)
         settings = _run_settings(values)
         if test:
-            settings["frame_range"] = range_around_keyframe(values["video"], values["keyframe"])
+            info: VideoInfo = values["video"]
+            first, last = range_around_keyframe(info, values["keyframe"])
+            if not frames_in_ranges(settings["time_ranges"], info.fps, last - first, first):
+                raise gr.Error("The keyframe is outside the chosen times. Move it to one of them.")
+            settings["frame_range"] = (first, last)
             settings["output_dir"] = Path(tempfile.mkdtemp(prefix="alpha_wm_test_"))
         use_sam = settings["mask_source"] == "sam"
         segmenter = self.segmenter(settings["sam_model"]) if use_sam else None
@@ -691,7 +755,25 @@ def _missing_input(values: dict[str, Any]) -> str | None:
         return "Set the ProPainter directory in the Settings tab first."
     if not values["mask_dir"] and not _selected_regions(values["annotation"], values["mode"]):
         return "Drag a box around the watermark first."
+    preview: MaskPreview | None = values["mask_preview"]
+    if _key_mask(values) and preview is not None:
+        regions = tuple(_selected_regions(values["annotation"], values["mode"]))
+        if (preview.keyframe, preview.regions) != (int(values["keyframe"]), regions):
+            return "The box or the keyframe changed after the correction. Confirm the region again."
+    try:
+        ranges = parse_time_ranges(values["time_ranges"] or "")
+    except ValueError as exc:
+        return f"Check the times under Remove Only Between: {exc}."
+    info: VideoInfo = values["video"]
+    if not frames_in_ranges(ranges, info.fps, info.frame_count):
+        return "None of the times under Remove Only Between is inside this video."
     return None
+
+
+def _key_mask(values: dict[str, Any]) -> str | None:
+    """Return the mask corrected by hand, unless the user's own masks replace it."""
+    preview: MaskPreview | None = values["mask_preview"]
+    return None if preview is None or values["mask_dir"] else preview.file
 
 
 def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
@@ -724,6 +806,8 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "input_video": values["video"].path,
         "output_dir": _output_path(values["output_dir"]),
         "regions": _selected_regions(values["annotation"], values["mode"]),
+        "key_mask": _key_mask(values),
+        "time_ranges": parse_time_ranges(values["time_ranges"] or ""),
         "mask_source": "sam" if use_sam else "region",
         "recovery": "analytic" if values["recovery"] == ANALYTIC_RECOVERY else "inpaint",
     }
@@ -787,6 +871,14 @@ def _build_input_column(gr: Any, ui: dict[str, Any]) -> None:
                 height="auto",
                 elem_id="thumbs",
             )
+        with gr.Column(elem_classes=["divider"]):
+            ui["time_ranges"] = gr.Textbox(
+                label="Remove Only Between (optional)",
+                placeholder="0:05-0:12, 1:30-1:45",
+                info="Leave blank for the whole video. 1:30- means from there to the end.",
+                max_lines=1,
+                elem_id="time-ranges",
+            )
 
     with gr.Column(elem_classes=["card"], elem_id="execution"):
         gr.HTML(render_step(4, "Execution"))
@@ -843,22 +935,50 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
         )
         ui["confirm"] = gr.Button("Confirm Region", elem_id="confirm", elem_classes=["i-check"])
         with gr.Column(elem_classes=["divider"]):
-            gr.Markdown("### SAM 2.1 Mask Preview (Keyframe)")
-            ui["mask_image"] = gr.Image(
-                show_label=False,
-                interactive=False,
-                container=False,
-                buttons=[],
-                elem_id="mask-preview",
-            )
-            ui["opacity"] = gr.Slider(
-                0,
-                100,
-                value=60,
-                step=1,
-                label="Mask Opacity",
-                elem_id="opacity",
-            )
+            with gr.Row(elem_classes=["card-head"]):
+                ui["mask_title"] = gr.HTML(render_mask_title(corrected=False))
+                ui["edit_mask"] = gr.Button(
+                    "Edit Mask", size="sm", interactive=False, elem_classes=["i-brush"]
+                )
+            with gr.Column() as view:
+                ui["mask_image"] = gr.Image(
+                    show_label=False,
+                    interactive=False,
+                    container=False,
+                    buttons=[],
+                    elem_id="mask-preview",
+                )
+                ui["opacity"] = gr.Slider(
+                    0,
+                    100,
+                    value=60,
+                    step=1,
+                    label="Mask Opacity",
+                    elem_id="opacity",
+                )
+            with gr.Column(visible=False) as editor:
+                ui["mask_editor"] = gr.ImageEditor(
+                    show_label=False,
+                    container=False,
+                    sources=(),
+                    transforms=(),
+                    layers=gr.LayerOptions(allow_additional_layers=False),
+                    brush=gr.Brush(
+                        colors=[(f"rgb{PAINT_COLOR}", PAINT_OPACITY)], color_mode="fixed"
+                    ),
+                    buttons=[],
+                    format="png",
+                    height=264,
+                    elem_id="mask-editor",
+                )
+                gr.Markdown(
+                    "Paint what is missing, erase what does not belong to the watermark.",
+                    elem_classes=["hint"],
+                )
+                with gr.Row(elem_id="mask-actions"):
+                    ui["cancel_mask"] = gr.Button("Cancel")
+                    ui["apply_mask"] = gr.Button("Use This Mask", elem_classes=["i-check"])
+            ui["mask_view"], ui["mask_edit"] = view, editor
 
 
 def _build_output_column(gr: Any, ui: dict[str, Any]) -> None:
@@ -1111,6 +1231,8 @@ def build_app() -> Any:
 CONTROL_NAMES = (
     "video",
     "annotation",
+    "mask_preview",
+    "time_ranges",
     "mode",
     "keyframe",
     "output_dir",
@@ -1194,6 +1316,7 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
             "annotation",
             "mask_preview",
             "mask_image",
+            "time_ranges",
         )
     ]
     preflight_outputs = [ui["preflight_box"], ui["preflight_state"], ui["preflight_report"]]
@@ -1203,7 +1326,9 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
     ui["preflight_run"].click(preflight, controls, preflight_outputs)
 
     keyframe_inputs = [ui["video"], ui["keyframe"], ui["annotation"]]
-    keyframe_outputs = [ui["thumbs"], ui["annotation"], ui["mask_preview"], ui["mask_image"]]
+    keyframe_outputs = [
+        ui[name] for name in ("thumbs", "annotation", "mask_preview", "mask_image", "keyframe_total")
+    ]
     ui["keyframe"].release(handlers.show_keyframe, keyframe_inputs, keyframe_outputs)
     ui["thumbs"].select(pick_thumbnail, ui["video"], ui["keyframe"]).then(
         handlers.show_keyframe, keyframe_inputs, keyframe_outputs
@@ -1246,6 +1371,20 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
     )
     ui["opacity"].release(
         handlers.show_mask, [ui["mask_preview"], ui["opacity"]], ui["mask_image"]
+    )
+
+    editor_outputs = [ui[name] for name in ("edit_mask", "mask_view", "mask_edit")]
+    ui["mask_preview"].change(
+        handlers.describe_mask, ui["mask_preview"], [ui["mask_title"], *editor_outputs]
+    )
+    ui["edit_mask"].click(
+        handlers.open_editor, ui["mask_preview"], [ui["mask_editor"], *editor_outputs]
+    )
+    ui["cancel_mask"].click(handlers.close_editor, ui["mask_preview"], editor_outputs)
+    ui["apply_mask"].click(
+        handlers.apply_correction,
+        [ui["mask_preview"], ui["mask_editor"], ui["opacity"]],
+        [ui["mask_preview"], ui["mask_image"]],
     )
 
     run_outputs = [

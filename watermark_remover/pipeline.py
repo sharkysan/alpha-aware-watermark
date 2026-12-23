@@ -24,10 +24,13 @@ from .disk import ensure_pipeline_disk_space, estimate_disk_space
 from .infra import ProPainterAdapter, SubprocessCommandRunner, require_executable
 from .mask_providers import (
     DirectoryMaskProvider,
+    FixedMaskProvider,
     MaskProvider,
     MultiRegionMaskProvider,
+    PartMaskProvider,
     RegionMaskProvider,
 )
+from .masks import load_key_mask
 from .models import PipelineConfig, QualityMetrics, Region
 from .motion import aligned_temporal_median
 from .ports import CommandRunner
@@ -41,7 +44,8 @@ from .roi import (
     min_roi_side,
 )
 from .sam21 import Sam21Segmenter
-from .scenes import Scene, detect_scenes
+from .scenes import Scene, clip_scenes, detect_scenes
+from .time_ranges import frames_in_ranges
 from .video import encode_frames, extract_frames, mux_original_audio, probe_video
 
 # Pixels ProPainter may hold on the GPU per run (width x height x frames).
@@ -92,6 +96,8 @@ class WatermarkRemovalPipeline:
         if self.config.frame_range is not None:
             start, end = self.config.frame_range
             frame_count = min(end, frame_count or end) - start
+        if frame_count > 0:
+            self._parts(fps, frame_count)  # Fail before the slow steps, not after them.
         self._report(0.02, "preflight", "Checking disk space and processing prerequisites")
         self._preflight_disk_space(width, height, frame_count)
         inpainter = self._build_inpainter()
@@ -119,13 +125,24 @@ class WatermarkRemovalPipeline:
             )
             self._report(0.14, "scenes", f"Scenes detected: {len(scenes)}")
 
+            parts = self._parts(fps, len(frame_paths))
+            if self.config.time_ranges:
+                covered = sum(part.length for part in parts)
+                self._report(
+                    0.14, "scenes", f"Removing the watermark in {covered} of {len(frame_paths)} frames"
+                )
             mask_provider = self._mask_provider or self._build_mask_provider(
-                width, height, frame_paths, work
+                width, height, frame_paths, parts, work
             )
+            if self.config.time_ranges:
+                mask_provider = PartMaskProvider(mask_provider, parts)
             metrics = self._prepare_frames(
                 frame_paths, scenes, mask_provider, width, height, work, store
             )
-            generated = self._inpaint_and_encode(scenes, width, height, fps, work, inpainter)
+            # Frames outside the parts still show the watermark. They must not be used to
+            # fill the frames inside, so every part is inpainted on its own.
+            pieces = [clip_scenes(scenes, part) for part in parts]
+            generated = self._inpaint_and_encode(pieces, width, height, fps, work, inpainter)
 
             self._report(0.96, "muxing", "Restoring original audio and writing output video")
             mux_original_audio(
@@ -151,6 +168,16 @@ class WatermarkRemovalPipeline:
     @property
     def _first_frame(self) -> int:
         return self.config.frame_range[0] if self.config.frame_range is not None else 0
+
+    def _parts(self, fps: float, frame_count: int) -> list[Scene]:
+        """Return the frames in which the watermark is removed."""
+        parts = frames_in_ranges(self.config.time_ranges, fps, frame_count, self._first_frame)
+        if not parts:
+            length = (self._first_frame + frame_count) / fps
+            raise ValueError(
+                f"None of the chosen times is inside the video, which ends after {length:.1f} s"
+            )
+        return parts
 
     def _time_range(self, fps: float) -> tuple[float, float] | None:
         if self.config.frame_range is None:
@@ -265,7 +292,7 @@ class WatermarkRemovalPipeline:
 
     def _inpaint_and_encode(
         self,
-        scenes: list[Scene],
+        pieces: list[list[Scene]],
         width: int,
         height: int,
         fps: float,
@@ -274,7 +301,7 @@ class WatermarkRemovalPipeline:
     ) -> Path:
         frames = sorted(work.analytic.glob("*.png"))
         masks = [work.residual / frame.name for frame in frames]
-        patches = self._inpaint(frames, masks, scenes, width, height, work, inpainter)
+        patches = self._inpaint(frames, masks, pieces, width, height, work, inpainter)
         encoded = work.temp / "encoded.mp4"
         if not patches:
             self._report(0.92, "encoding", "Nothing to inpaint; encoding frames")
@@ -290,7 +317,7 @@ class WatermarkRemovalPipeline:
         self,
         frames: list[Path],
         masks: list[Path],
-        scenes: list[Scene],
+        pieces: list[list[Scene]],
         width: int,
         height: int,
         work: _Workspace,
@@ -304,7 +331,11 @@ class WatermarkRemovalPipeline:
         largest = max(roi.width * roi.height for roi in areas) * self.config.resize_ratio**2
         length = int(SEGMENT_PIXEL_BUDGET / max(1.0, largest))
         length = max(SEGMENT_MIN_FRAMES, min(SEGMENT_MAX_FRAMES, length))
-        segments = plan_inpaint_segments(scenes, length, SEGMENT_CONTEXT_FRAMES)
+        segments = [
+            segment
+            for scenes in pieces
+            for segment in plan_inpaint_segments(scenes, length, SEGMENT_CONTEXT_FRAMES)
+        ]
 
         patches: list[InpaintedPatch] = []
         for number, segment in enumerate(segments):
@@ -439,9 +470,17 @@ class WatermarkRemovalPipeline:
         width: int,
         height: int,
         frame_paths: list[Path],
+        parts: list[Scene],
         work: _Workspace,
     ) -> MaskProvider:
         regions = self._resolve_regions(width, height)
+        drawn = (
+            load_key_mask(self.config.key_mask, width, height)
+            if self.config.key_mask is not None
+            else None
+        )
+        if drawn is not None and not self.config.selected_regions:
+            regions = (Region(*cv2.boundingRect(drawn)),)
         fallback: MaskProvider = (
             RegionMaskProvider(regions[0])
             if len(regions) == 1
@@ -452,14 +491,20 @@ class WatermarkRemovalPipeline:
                 self.config.mask_dir, fallback=fallback, first_frame=self._first_frame
             )
         if self.config.mask_source == "sam":
-            self._track_with_sam(frame_paths, regions, work.sam_masks)
-            return DirectoryMaskProvider(work.sam_masks)
-        return fallback
+            # The masks are needed from the keyframe to the farthest chosen frame.
+            keyframe = min(max(0, self.config.keyframe - self._first_frame), len(frame_paths) - 1)
+            first = min(keyframe, parts[0].start)
+            tracked = frame_paths[first : max(keyframe + 1, parts[-1].end)]
+            self._track_with_sam(tracked, keyframe - first, regions, drawn, work.sam_masks)
+            return DirectoryMaskProvider(work.sam_masks, first_frame=-first)
+        return fallback if drawn is None else FixedMaskProvider(drawn)
 
     def _track_with_sam(
         self,
         frame_paths: list[Path],
+        keyframe: int,
         regions: tuple[Region, ...],
+        key_mask: np.ndarray | None,
         output_dir: Path,
     ) -> None:
         total = len(frame_paths)
@@ -467,7 +512,6 @@ class WatermarkRemovalPipeline:
             self._report(0.35, "tracking", "Reusing checkpointed SAM 2.1 masks")
             return
 
-        keyframe = min(max(0, self.config.keyframe - self._first_frame), total - 1)
         self._report(0.15, "tracking", f"Loading SAM 2.1 ({self.config.sam_model})")
         segmenter = self._segmenter or Sam21Segmenter(self.config.sam_model)
         message = f"Tracking watermark in both directions from frame {self.config.keyframe}"
@@ -477,6 +521,7 @@ class WatermarkRemovalPipeline:
                 keyframe,
                 regions,
                 output_dir,
+                key_mask=key_mask,
                 on_progress=lambda done, count: self._report(
                     0.16 + 0.18 * done / count, "tracking", message
                 ),

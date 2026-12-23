@@ -33,6 +33,8 @@ Checkpoint reuse is guarded by a fingerprint containing:
 
 - source video path, size and modification timestamp;
 - mask-directory file identities when masks are used;
+- the content of a keyframe mask drawn by hand;
+- the chosen times;
 - selected regions, mask source, SAM 2.1 model and keyframe;
 - recovery method;
 - scene/chunk/temporal settings;

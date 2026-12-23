@@ -4,14 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 
+from .models import Region
 from .video import probe_video
 
 THUMBNAIL_COUNT = 5
 THUMBNAIL_WIDTH = 192
+# The mask in the editor is see-through, so the picture stays visible while painting.
+PAINT_COLOR = (47, 139, 255)
+PAINT_OPACITY = 0.6
+# Small areas are enlarged to this width, so a brush can follow thin strokes.
+EDITOR_WIDTH = 960
 
 
 @dataclass(frozen=True)
@@ -26,6 +33,21 @@ class VideoInfo:
     @property
     def duration_seconds(self) -> float:
         return self.frame_count / self.fps if self.fps > 0 else 0.0
+
+
+@dataclass(frozen=True, eq=False)
+class MaskPreview:
+    """A confirmed mask and what it was made from.
+
+    Compared by identity, because Gradio hashes its states and images have no hash.
+    """
+
+    frame: np.ndarray
+    mask: np.ndarray
+    keyframe: int
+    regions: tuple[Region, ...]
+    # The mask as an image file, once it was corrected by hand.
+    file: str | None = None
 
 
 def read_video_info(path: str | Path) -> VideoInfo:
@@ -93,3 +115,56 @@ def blend_mask_preview(frame: np.ndarray, mask: np.ndarray, opacity: float) -> n
     mask_rgb = np.repeat(mask[..., None], 3, axis=2).astype(np.float32)
     blended = frame.astype(np.float32) * (1.0 - share) + mask_rgb * share
     return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+
+def painting_area(preview: MaskPreview) -> Region:
+    """Return the mask and the boxes with their surroundings, which is what the editor shows."""
+    height, width = preview.mask.shape
+    x, y, mask_width, mask_height = cv2.boundingRect(preview.mask)
+    places = [*preview.regions, Region(x, y, mask_width, mask_height)]
+    left = min(place.x for place in places)
+    top = min(place.y for place in places)
+    right = max(place.x + place.width for place in places)
+    bottom = max(place.y + place.height for place in places)
+    margin = max(24, (right - left) // 4, (bottom - top) // 2)
+    left, top = max(0, left - margin), max(0, top - margin)
+    return Region(
+        x=left,
+        y=top,
+        width=min(width, right + margin) - left,
+        height=min(height, bottom + margin) - top,
+    )
+
+
+def editor_value(preview: MaskPreview) -> dict[str, Any]:
+    """Return the enlarged picture and the mask as a layer to paint on and erase from."""
+    area = painting_area(preview)
+    rows, columns = slice(area.y, area.y + area.height), slice(area.x, area.x + area.width)
+    size = _editor_size(area)
+    picture = cv2.resize(preview.frame[rows, columns], size, interpolation=cv2.INTER_CUBIC)
+    mask = cv2.resize(preview.mask[rows, columns], size, interpolation=cv2.INTER_NEAREST)
+    layer: np.ndarray = np.zeros((*mask.shape, 4), np.uint8)
+    layer[mask > 0] = (*PAINT_COLOR, round(255 * PAINT_OPACITY))
+    return {"background": picture, "layers": [layer], "composite": None}
+
+
+def corrected_mask(preview: MaskPreview, drawing: dict[str, Any] | None) -> np.ndarray:
+    """Return the mask of the whole frame after painting and erasing in the editor."""
+    area = painting_area(preview)
+    painted: np.ndarray = np.zeros((area.height, area.width), np.uint8)
+    for layer in (drawing or {}).get("layers") or []:
+        opacity = cv2.resize(
+            layer[..., 3], (area.width, area.height), interpolation=cv2.INTER_AREA
+        )
+        painted = np.maximum(painted, opacity)
+    mask = preview.mask.copy()
+    # Half of the paint's opacity ignores the soft edge of the brush.
+    mask[area.y : area.y + area.height, area.x : area.x + area.width] = np.where(
+        painted >= 255 * PAINT_OPACITY / 2, 255, 0
+    )
+    return mask
+
+
+def _editor_size(area: Region) -> tuple[int, int]:
+    factor = max(1.0, EDITOR_WIDTH / area.width)
+    return round(area.width * factor), round(area.height * factor)

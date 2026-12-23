@@ -111,12 +111,16 @@ def build_checkpoint_fingerprint(config: PipelineConfig) -> str:
             "mtime_ns": input_stat.st_mtime_ns,
         },
         "mask_dir": _mask_directory_identity(config.mask_dir),
+        "key_mask": hashlib.sha256(config.key_mask.read_bytes()).hexdigest()
+        if config.key_mask is not None
+        else None,
         "region": asdict(config.region) if config.region is not None else None,
         "regions": [asdict(region) for region in config.regions],
         "mask_source": config.mask_source,
         "sam_model": config.sam_model,
         "keyframe": config.keyframe,
         "frame_range": config.frame_range,
+        "time_ranges": config.time_ranges,
         "recovery": config.recovery,
         "temporal_radius": config.temporal_radius,
         "chunk_size": config.chunk_size,

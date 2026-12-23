@@ -15,8 +15,9 @@ import cv2
 import numpy as np
 
 from .cancellation import CancelToken
+from .masks import split_by_region
 from .models import Region
-from .overlay_locator import OverlayLocator, overlay_detail
+from .overlay_locator import DrawnMask, OverlayLocator, overlay_detail
 
 SAM_MODELS: dict[str, str] = {
     "tiny": "facebook/sam2.1-hiera-tiny",
@@ -80,14 +81,19 @@ def plan_windows(keyframe: int, frame_count: int, size: int) -> list[tuple[int, 
 class _OverlayTrack:
     """Decide on the final mask of one watermark for every frame of one direction."""
 
-    def __init__(self, frame: np.ndarray, key_mask: np.ndarray) -> None:
+    def __init__(
+        self, frame: np.ndarray, key_mask: np.ndarray, own: np.ndarray | None = None
+    ) -> None:
+        """``own`` is SAM 2.1's shape when ``key_mask`` was corrected by hand."""
         self.key_mask = key_mask
-        self.mask = key_mask
+        self._own = own
         self._minimum_area = int(key_mask.sum()) * MIN_AREA_RATIO
         self._locator = OverlayLocator(frame, key_mask)
+        self.restart()
 
     def restart(self) -> None:
         self.mask = self.key_mask
+        self._drawing = None if self._own is None else DrawnMask(self.key_mask, self._own)
 
     def update(self, detail: np.ndarray, tracked: np.ndarray, others: np.ndarray) -> str:
         """Set the mask from the tracker, the overlay's look, or the previous frame."""
@@ -98,8 +104,13 @@ class _OverlayTrack:
             return "relocated"
         if lost:
             return "reused"
+        learned = tracked
         self.mask = tracked
-        self._locator.learn(detail, tracked)
+        if self._drawing is not None and self._drawing.follow(tracked):
+            # SAM 2.1 returns to its own idea of the shape after a few frames.
+            learned = self._drawing.mask
+            self.mask = self._drawing.complete(tracked)
+        self._locator.learn(detail, learned)
         return "tracked"
 
 
@@ -125,10 +136,15 @@ class Sam21Segmenter:
         regions: Sequence[Region],
         output_dir: Path,
         *,
+        key_mask: np.ndarray | None = None,
         on_progress: TrackProgress | None = None,
         cancel: CancelToken | None = None,
     ) -> TrackSummary:
-        """Write one mask per frame and report how often tracking needed help."""
+        """Write one mask per frame and report how often tracking needed help.
+
+        ``key_mask`` is the exact shape on the keyframe; without it, SAM 2.1 finds the
+        shape inside the boxes.
+        """
         output_dir.mkdir(parents=True, exist_ok=True)
         token = cancel or CancelToken()
         results: dict[str, set[int]] = {"tracked": set(), "relocated": set(), "reused": set()}
@@ -142,10 +158,9 @@ class Sam21Segmenter:
                 prompt_index = (end - 1 if reverse else start) - start
                 with self._state(frames) as state:
                     if not overlays:
-                        overlays = [
-                            _OverlayTrack(frames[prompt_index], mask)
-                            for mask in self._prompt_boxes(state, prompt_index, regions)
-                        ]
+                        overlays = self._first_overlays(
+                            state, frames[prompt_index], prompt_index, regions, key_mask
+                        )
                     else:
                         if start + prompt_index == keyframe:
                             for overlay in overlays:
@@ -212,6 +227,26 @@ class Sam21Segmenter:
 
     def _state(self, frames: Sequence[np.ndarray]) -> _SamState:
         return _SamState(self._load(), frames)
+
+    def _first_overlays(
+        self,
+        state: Any,
+        frame: np.ndarray,
+        frame_index: int,
+        regions: Sequence[Region],
+        key_mask: np.ndarray | None,
+    ) -> list[_OverlayTrack]:
+        """Prompt SAM 2.1 on the keyframe with the boxes, or with a mask drawn by hand."""
+        shapes = self._prompt_boxes(state, frame_index, regions)
+        if key_mask is None:
+            return [_OverlayTrack(frame, shape) for shape in shapes]
+        overlays = []
+        for shape, drawn in zip(shapes, split_by_region(key_mask, regions), strict=True):
+            if drawn.any():
+                overlays.append(_OverlayTrack(frame, drawn, own=shape))
+        self._load().reset_state(state)
+        self._prompt_masks(state, frame_index, [overlay.mask for overlay in overlays])
+        return overlays
 
     def _prompt_boxes(
         self,

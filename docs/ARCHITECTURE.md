@@ -26,10 +26,18 @@ Mask acquisition is separated from orchestration:
 MaskProvider
 ├── RegionMaskProvider
 ├── MultiRegionMaskProvider
+├── FixedMaskProvider          # a mask drawn by hand, without SAM 2.1
+├── PartMaskProvider           # wraps another one and is empty outside the chosen times
 └── DirectoryMaskProvider      # your own masks, or the ones SAM 2.1 wrote
 ```
 
 `DirectoryMaskProvider` can fall back to a region mask when a per-frame mask is missing.
+
+A mask corrected by hand is the prompt for SAM 2.1 instead of the box. SAM 2.1 returns to its own idea of the shape after a few frames, so `DrawnMask` moves the drawing to the tracked mask in every frame. It takes the place from the tracked mask only, not from the picture: when the camera pans, the best visual match drifts away with the background.
+
+## Chosen times
+
+`--only` limits the removal to parts of the video. SAM 2.1 then tracks only from the keyframe to the farthest part, and each part is inpainted on its own. Frames outside still show the watermark, so ProPainter must not use them to fill the frames inside. A part always has at least two frames, because ProPainter fails on a single one.
 
 ## Memory characteristics
 
@@ -64,7 +72,7 @@ watermark_remover/
 ├── models.py           # typed configuration/value objects
 ├── motion.py           # optical-flow alignment
 ├── overlay_finder.py   # suggests boxes for logos that stay in place
-├── overlay_locator.py  # finds a lost overlay again by its look
+├── overlay_locator.py  # finds a lost overlay again, keeps drawn masks in place
 ├── pipeline.py         # orchestration
 ├── ports.py            # protocols
 ├── progress.py         # structured progress events/reporters
@@ -72,6 +80,7 @@ watermark_remover/
 ├── sam21.py            # SAM 2.1 segmentation and tracking
 ├── scenes.py           # hard scene-cut detection
 ├── settings.py         # ProPainter paths from .env
+├── time_ranges.py      # parts of a video given as times
 ├── ui.py               # optional Gradio UI
 ├── ui_desktop.py       # folder dialog, opening files, GPU name
 ├── ui_media.py         # preview frames, thumbnails and mask overlay

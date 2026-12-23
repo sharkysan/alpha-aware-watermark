@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -8,6 +9,7 @@ import numpy as np
 
 from .masks import load_frame_mask, region_mask
 from .models import Region
+from .scenes import Scene
 
 
 class MaskProvider(Protocol):
@@ -68,6 +70,40 @@ class MultiRegionMaskProvider:
             )
             union = np.maximum(union, mask)
         return union
+
+
+@dataclass(frozen=True)
+class FixedMaskProvider:
+    """Provide one mask, for example drawn by hand, for every frame."""
+
+    mask: np.ndarray
+
+    def get_mask(
+        self,
+        frame_index: int,
+        frame_width: int,
+        frame_height: int,
+    ) -> np.ndarray:
+        del frame_index, frame_width, frame_height
+        return self.mask
+
+
+@dataclass(frozen=True)
+class PartMaskProvider:
+    """Provide masks only inside the chosen parts, so other frames stay as they are."""
+
+    inner: MaskProvider
+    parts: Sequence[Scene]
+
+    def get_mask(
+        self,
+        frame_index: int,
+        frame_width: int,
+        frame_height: int,
+    ) -> np.ndarray:
+        if any(part.start <= frame_index < part.end for part in self.parts):
+            return self.inner.get_mask(frame_index, frame_width, frame_height)
+        return np.zeros((frame_height, frame_width), np.uint8)
 
 
 @dataclass(frozen=True)

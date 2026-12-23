@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .time_ranges import TimeRange, validate_time_ranges
+
 
 @dataclass(frozen=True)
 class Region:
@@ -46,12 +48,16 @@ class PipelineConfig:
     report_path: Path
     propainter_python: Path | None = None
     mask_dir: Path | None = None
+    # White where the watermark is on the keyframe; replaces the shape SAM 2.1 finds.
+    key_mask: Path | None = None
     region: Region | None = None
     regions: tuple[Region, ...] = ()
     mask_source: str = "region"
     sam_model: str = "large"
     keyframe: int = 0
     frame_range: tuple[int, int] | None = None
+    # Seconds in which the watermark is removed; the rest of the video stays as it is.
+    time_ranges: tuple[TimeRange, ...] = ()
     recovery: str = "inpaint"
     detail_recovery: bool = True
     temporal_radius: int = 2
@@ -89,6 +95,12 @@ class PipelineConfig:
                 raise ValueError("frame_range must be a start frame before an end frame")
             if self.mask_source == "sam" and not start <= self.keyframe < end:
                 raise ValueError("keyframe must be inside frame_range")
+        validate_time_ranges(self.time_ranges)
+        if self.key_mask is not None:
+            if self.mask_dir is not None:
+                raise ValueError("key_mask and mask_dir cannot be used together")
+            if not self.key_mask.is_file():
+                raise ValueError(f"key_mask must point to an existing image: {self.key_mask}")
         if self.propainter_python is not None and not self.propainter_python.is_file():
             raise ValueError(
                 f"propainter_python must point to an existing executable file: "

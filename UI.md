@@ -24,11 +24,32 @@ Gradio starts a local web application and prints its local address in the termin
 2. **Processing Mode**: choose one watermark or several regions.
 3. **Keyframe**: pick a frame where the watermark is easy to see, with the slider or the thumbnails.
 4. **Select Watermark Region**: click **Find Logo** for a suggestion, or drag a box around the watermark. The box can be moved and resized.
-5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again. Logos that jump are found again automatically.
+5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again, or correct it by hand (see below). Logos that jump are found again automatically.
 6. **Test 2 Seconds First**: check the result on a short part around the keyframe. It is shown in the preview and not saved to the output directory.
 7. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
 
 Confirming is a preview. A run without it uses the same box and gives the same mask.
+
+### Correct the mask by hand
+
+**Edit Mask** shows the surroundings of the watermark enlarged, with the mask in blue. Paint what is missing, erase what does not belong to the watermark, and click **Use This Mask**. The title then says *Corrected*.
+
+SAM 2.1 tracks the corrected mask through the video. As long as the watermark keeps its shape, your drawing is used in every frame at the place where SAM 2.1 sees it, and erased areas stay erased. When the shape changes, for example with the next subtitle, SAM 2.1's own mask is used from there on.
+
+A correction belongs to its box and keyframe. If you change one of them, confirm the region again. With **Rectangle** as the mask in the Settings tab, the drawing is used unchanged for every frame.
+
+### Remove only between certain times
+
+Fill in **Remove Only Between** when the watermark is visible only for a while, or when only some parts matter:
+
+| Input | Meaning |
+|---|---|
+| `0:05-0:12` | From second 5 to second 12 |
+| `0:05-0:12, 1:30-1:45` | Two parts |
+| `1:30-` | From 1:30 to the end |
+| *(blank)* | The whole video |
+
+Times are seconds, `M:SS` or `H:MM:SS`, with decimals if needed (`0:05.5`). The time of the keyframe is shown next to its number. The result is still the whole video; frames outside the times keep their picture. Shorter times also make a run faster.
 
 **Stop** ends the run, including ProPainter. Closing or reloading the browser tab also stops it.
 
@@ -76,7 +97,7 @@ UI, and preflight still validates whatever ends up in them.
 
 ## Batch tab
 
-Load one example video in the Main tab, draw the box and test it. Then choose a folder in the Batch tab. Every video in it is processed with the same box and settings, and the results go to a folder named `clean` next to the videos unless you choose another one.
+Load one example video in the Main tab, draw the box and test it. Then choose a folder in the Batch tab. Every video in it is processed with the same box, corrected mask, times and settings, and the results go to a folder named `clean` next to the videos unless you choose another one.
 
 Videos must have the same picture shape as the example; other resolutions are fine. You can stop at any time and start again later, because finished videos are skipped.
 

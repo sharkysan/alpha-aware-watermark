@@ -27,14 +27,18 @@ class SimulatedSam:
     def __init__(self) -> None:
         self.calls: list[tuple[int, tuple[Region, ...]]] = []
         self.closed = False
+        self.frames = 0
 
-    def track(self, frame_paths, keyframe, regions, output_dir, *, on_progress, cancel):
+    def track(self, frame_paths, keyframe, regions, output_dir, *, key_mask, on_progress, cancel):
         self.calls.append((keyframe, tuple(regions)))
+        self.frames = len(frame_paths)
         output_dir.mkdir(parents=True, exist_ok=True)
         for index in range(len(frame_paths)):
             mask = np.zeros((SIZE[1], SIZE[0]), np.uint8)
             for region in regions:
                 mask[region.y : region.y + region.height, region.x : region.x + region.width] = 255
+            if key_mask is not None:
+                mask = key_mask
             cv2.imwrite(str(output_dir / f"{index:06d}.png"), mask)
             on_progress(index + 1, len(frame_paths))
         return TrackSummary()
@@ -195,3 +199,84 @@ def test_own_masks_keep_their_numbers_in_a_part(config: PipelineConfig, tmp_path
 def test_invalid_part_is_rejected(config: PipelineConfig, frame_range: tuple[int, int]) -> None:
     with pytest.raises(ValueError, match="frame_range"):
         _replace(config, mask_source="sam", frame_range=frame_range, keyframe=2).validate()
+
+
+def _removed(config: PipelineConfig, region: Region = LOGO) -> list[bool]:
+    return [abs(_mean(frame, region) - 90) < 6 for frame in _read_video(config.output_path)]
+
+
+def _write_mask(path: Path, *regions: Region) -> Path:
+    mask = np.zeros((SIZE[1], SIZE[0]), np.uint8)
+    for region in regions:
+        mask[region.y : region.y + region.height, region.x : region.x + region.width] = 255
+    cv2.imwrite(str(path), mask)
+    return path
+
+
+def test_watermark_is_removed_only_between_the_chosen_times(config: PipelineConfig) -> None:
+    # 25 frames per second: frames 2 and 3, and from frame 8 to the end.
+    timed = _replace(config, time_ranges=((0.08, 0.16), (0.32, float("inf"))))
+    runner = SimulatedProPainter()
+    WatermarkRemovalPipeline(timed, runner=runner).run()
+
+    chosen = [index in (2, 3) or index >= 8 for index in range(FRAMES)]
+    frames = _read_video(config.output_path)
+    assert len(frames) == FRAMES
+    assert [_mean(frame, LOGO) > 200 for frame in frames] == [not inside for inside in chosen]
+    assert _removed(config) == chosen
+    # Every part is filled on its own: frames outside still show the watermark.
+    assert runner.inpaint_count == 2
+
+
+def test_analytic_recovery_leaves_frames_outside_the_times_alone(config: PipelineConfig) -> None:
+    timed = _replace(config, time_ranges=((0.16, 0.32),), recovery="analytic")
+    WatermarkRemovalPipeline(timed, runner=SimulatedProPainter()).run()
+    with config.report_path.open(encoding="utf-8") as file:
+        masked = [int(row["support_pixels"]) > 0 for row in csv.DictReader(file)]
+    assert masked == [4 <= index < 8 for index in range(FRAMES)]
+
+
+def test_sam_tracks_only_from_the_keyframe_to_the_chosen_times(config: PipelineConfig) -> None:
+    sam = SimulatedSam()
+    timed = _replace(config, mask_source="sam", keyframe=2, time_ranges=((0.16, 0.28),))
+    WatermarkRemovalPipeline(timed, runner=SimulatedProPainter(), segmenter=sam).run()
+    assert (sam.calls, sam.frames) == ([(0, (LOGO,))], 5)
+    assert _removed(config) == [4 <= index < 7 for index in range(FRAMES)]
+
+
+def test_times_and_a_test_part_work_together(config: PipelineConfig) -> None:
+    part = _replace(config, frame_range=(3, 9), time_ranges=((0.2, 0.28),))
+    WatermarkRemovalPipeline(part, runner=SimulatedProPainter()).run()
+    assert _removed(config) == [False, False, True, True, False, False]
+
+
+def test_times_outside_the_video_are_rejected_before_the_work(config: PipelineConfig) -> None:
+    runner = SimulatedProPainter()
+    with pytest.raises(ValueError, match=r"ends after 0\.5 s"):
+        WatermarkRemovalPipeline(_replace(config, time_ranges=((5, 6),)), runner=runner).run()
+    assert runner.commands == []
+
+
+@pytest.mark.parametrize("mask_source", ["region", "sam"])
+def test_mask_drawn_by_hand_replaces_the_box(
+    config: PipelineConfig, tmp_path: Path, mask_source: str
+) -> None:
+    drawn = _replace(
+        config,
+        region=None,
+        mask_source=mask_source,
+        key_mask=_write_mask(tmp_path / "key.png", FAR_LOGO),
+    )
+    sam = SimulatedSam()
+    WatermarkRemovalPipeline(drawn, runner=SimulatedProPainter(), segmenter=sam).run()
+    assert _removed(config, FAR_LOGO) == [True] * FRAMES
+    assert _removed(config, LOGO) == [False] * FRAMES
+    assert sam.calls == ([(0, (FAR_LOGO,))] if mask_source == "sam" else [])
+
+
+def test_key_mask_must_exist_and_excludes_own_masks(config: PipelineConfig, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="existing image"):
+        _replace(config, key_mask=tmp_path / "missing.png").validate()
+    mask = _write_mask(tmp_path / "key.png", LOGO)
+    with pytest.raises(ValueError, match="together"):
+        _replace(config, key_mask=mask, mask_dir=tmp_path).validate()
