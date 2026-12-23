@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO
 
@@ -219,3 +219,61 @@ class ProPainterAdapter:
                 f"ProPainter returned {len(frames)} frames, but {expected} were expected."
             )
         return frames
+
+
+class DiffuEraserAdapter:
+    """Refine inpainted frames with DiffuEraser, which paints new detail with a diffusion model."""
+
+    RUNNER = Path(__file__).with_name("diffueraser_runner.py")
+    WEIGHTS = ("diffuEraser", "stable-diffusion-v1-5", "sd-vae-ft-mse", "PCM_Weights")
+
+    def __init__(
+        self, repo_dir: Path, runner: CommandRunner, python_executable: Path | None = None
+    ) -> None:
+        self.repo_dir = repo_dir
+        self.runner = runner
+        self.python_executable = python_executable
+
+    def validate(self) -> None:
+        """Raise when DiffuEraser is incomplete, before the slow steps start."""
+        if not (self.repo_dir / "diffueraser" / "diffueraser.py").is_file():
+            raise FileNotFoundError(f"This is not a DiffuEraser directory: {self.repo_dir}")
+        missing = [n for n in self.WEIGHTS if not (self.repo_dir / "weights" / n).is_dir()]
+        if missing:
+            raise FileNotFoundError(
+                f"DiffuEraser weights are missing in {self.repo_dir / 'weights'}: "
+                f"{', '.join(missing)}"
+            )
+        if self.python_executable is not None and not self.python_executable.is_file():
+            raise FileNotFoundError(
+                f"Could not find DiffuEraser Python executable: {self.python_executable}"
+            )
+
+    def refine(
+        self, frames_dir: Path, masks_dir: Path, inpainted: Sequence[Path], output_dir: Path
+    ) -> list[Path]:
+        """Return refined frames in the same number and size as the inpainted ones."""
+        priori = output_dir / "priori"
+        priori.mkdir(parents=True)
+        for index, frame in enumerate(inpainted):
+            shutil.copyfile(frame, priori / f"{index:05d}.png")
+        folders = {
+            "frames": frames_dir,
+            "masks": masks_dir,
+            "priori": priori,
+            "output": output_dir / "frames",
+        }
+        self.runner.run(
+            [
+                str(self.python_executable or sys.executable),
+                str(self.RUNNER),
+                *(part for name, path in folders.items() for part in (f"--{name}", str(path))),
+            ],
+            cwd=self.repo_dir,
+        )
+        refined = sorted(folders["output"].glob("*.png"))
+        if len(refined) != len(inpainted):
+            raise RuntimeError(
+                f"DiffuEraser returned {len(refined)} frames, but {len(inpainted)} were expected."
+            )
+        return refined

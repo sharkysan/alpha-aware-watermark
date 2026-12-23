@@ -51,6 +51,9 @@ def test_command_shown_in_the_ui_reproduces_the_run(recovery: str) -> None:
         resize_ratio=0.75,
         fp16=True,
         roi_padding=40,
+        engine="diffueraser",
+        diffueraser_dir=Path("Diffu Eraser"),
+        diffueraser_python=Path("other/python.exe"),
         output_format="h265",
         quality=22,
         save_debug=True,
@@ -67,3 +70,27 @@ def test_unreadable_time_is_explained(capsys: pytest.CaptureFixture[str]) -> Non
     with pytest.raises(SystemExit):
         _parse("--only", "soon")
     assert "Write it like 0:05-0:12" in capsys.readouterr().err
+
+
+def test_found_subtitles_set_the_box_and_the_keyframe(monkeypatch, capsys) -> None:
+    from watermark_remover import cli
+    from watermark_remover.subtitle_finder import SubtitleArea
+
+    configs: list[PipelineConfig] = []
+    found = SubtitleArea(Region(10, 200, 300, 40), 77)
+    monkeypatch.setattr(cli, "find_subtitles", lambda video: found)
+    monkeypatch.setattr(cli, "_run_with_progress", lambda config: configs.append(config))
+    monkeypatch.setattr("sys.argv", ["x", "clip.mp4", "--propainter", "PP", "--find-subtitles"])
+    cli.main()
+    assert (configs[0].regions, configs[0].keyframe) == ((found.region,), 77)
+    assert "--region 10 200 300 40 --keyframe 77" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra", [["--find-logo"], ["--region", "1", "2", "3", "4"]])
+def test_finding_cannot_be_combined(monkeypatch, extra: list[str]) -> None:
+    from watermark_remover import cli
+
+    argv = ["x", "clip.mp4", "--propainter", "PP", "--find-subtitles", *extra]
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit, match="either"):
+        cli.main()

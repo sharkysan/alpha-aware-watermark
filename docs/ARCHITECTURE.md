@@ -16,7 +16,7 @@ With `--resume`, completed analytic/residual chunks are persisted beneath the ou
 
 Checkpoint state is fingerprinted and incomplete outputs are rejected. After a fully successful run, the per-input checkpoint data is removed automatically.
 
-SAM 2.1 masks and the prepared frames are checkpointed. Source-frame extraction and the final ProPainter pass are repeated after restart.
+SAM 2.1 masks, the prepared frames and finished ProPainter parts are checkpointed. Source-frame extraction is repeated after restart.
 
 ## Mask providers
 
@@ -38,6 +38,22 @@ A mask corrected by hand is the prompt for SAM 2.1 instead of the box. SAM 2.1 r
 ## Chosen times
 
 `--only` limits the removal to parts of the video. SAM 2.1 then tracks only from the keyframe to the farthest part, and each part is inpainted on its own. Frames outside still show the watermark, so ProPainter must not use them to fill the frames inside. A part always has at least two frames, because ProPainter fails on a single one.
+
+## Checking the mask before a run
+
+`MaskReview` tracks the mask into a temporary folder. Every corrected frame owns the frames up to the middle between it and its neighbours, so a correction only repeats that part. New masks replace the old ones when tracking is complete, which keeps the folder usable after Stop. The run then reads the folder like a directory of the user's own masks.
+
+## Colours
+
+FFmpeg reads untagged video as BT.601, but players show HD video as BT.709. `probe_color()` therefore chooses the matrix from the picture height when the tag is missing. Eight-bit results are always written as BT.709. For 10-bit results, the frames stay in 16 bits until encoding, and only the inpainted pixels come from 8-bit models.
+
+## Subtitles
+
+A small text detector (PP-OCRv3, 2.4 MB, runs on the CPU with OpenCV) reads 48 frames. Subtitles are text on one line that is centred in the picture and changes its width. Logos never change, and text in the scene moves.
+
+## DiffuEraser
+
+`diffueraser_runner.py` runs in DiffuEraser's own environment. It replaces the functions that read and write compressed videos, starts from ProPainter's frames, and loads the weights one by one in half precision, which avoids more than 11 GB of main memory.
 
 ## Memory characteristics
 
@@ -65,6 +81,9 @@ watermark_remover/
 ├── checkpoints.py      # resumable analytic/residual chunk checkpoints
 ├── chunks.py           # bounded scene chunk planning
 ├── cli.py              # CLI argument handling
+├── color.py            # colour tags and output formats
+├── comparison.py       # video behind the before/after view
+├── diffueraser_runner.py  # optional step, runs in DiffuEraser's environment
 ├── disk.py             # disk-space estimation and preflight
 ├── infra.py            # subprocess + ProPainter adapter
 ├── mask_providers.py   # MaskProvider strategies
@@ -77,12 +96,15 @@ watermark_remover/
 ├── ports.py            # protocols
 ├── progress.py         # structured progress events/reporters
 ├── reporting.py        # CSV quality reporting
+├── review.py           # check and correction of the mask before a run
 ├── sam21.py            # SAM 2.1 segmentation and tracking
 ├── scenes.py           # hard scene-cut detection
 ├── settings.py         # ProPainter paths from .env
+├── subtitle_finder.py  # finds burned-in subtitles
 ├── time_ranges.py      # parts of a video given as times
 ├── ui.py               # optional Gradio UI
 ├── ui_desktop.py       # folder dialog, opening files, GPU name
+├── ui_mask.py          # correction and check of the mask in the UI
 ├── ui_media.py         # preview frames, thumbnails and mask overlay
 ├── ui_preflight.py     # UI readiness/preflight reporting
 ├── ui_render.py        # HTML fragments of the UI
@@ -110,4 +132,4 @@ Every push to `main` and pull request is checked with dependency consistency, Ru
 
 ## Remaining improvements
 
-Useful next steps include checkpointing frame extraction and the final ProPainter phase, structured run manifests/logging, GPU integration tests, and container/lockfile reproducibility.
+Useful next steps include checkpointing frame extraction, structured run manifests/logging, GPU integration tests, and container/lockfile reproducibility.

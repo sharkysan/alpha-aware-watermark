@@ -348,8 +348,8 @@ def test_hdr_video_keeps_its_depth_and_colours(config: PipelineConfig, tmp_path:
     source = tmp_path / "hdr.mp4"
     tags = "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084"
     subprocess.run(
-        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "gradients=s=320x240:d=0.4:r=25"]
-        + ["-vf", f"format=gbrp10le,scale=out_color_matrix=bt2020nc,format=yuv420p10le,{tags}"]
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=320x240:d=0.4:r=25"]
+        + ["-vf", f"format=yuv420p10le,geq=lum=64+2*X+Y:cb=512:cr=512,{tags}"]
         + ["-c:v", "libx265", "-x265-params", "log-level=error:crf=4", str(source)],
         check=True,
     )
@@ -379,3 +379,35 @@ def test_ten_bits_need_the_inpaint_method(config: PipelineConfig) -> None:
         _replace(config, output_format="h265-10bit", recovery="analytic").validate()
     with pytest.raises(ValueError, match="output_format"):
         _replace(config, output_format="avi").validate()
+
+
+def test_diffueraser_refines_every_part_and_counts_for_resuming(
+    config: PipelineConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from watermark_remover import pipeline
+
+    seen = []
+
+    class Refiner:
+        def __init__(self, repo_dir, runner, python) -> None:
+            seen.append((repo_dir, python))
+
+        def validate(self) -> None:
+            seen.append("validated")
+
+        def refine(self, frames_dir, masks_dir, inpainted, output_dir):
+            seen.append(len(inpainted))
+            for path in inpainted:
+                cv2.imwrite(str(path), np.full_like(cv2.imread(str(path)), 60))
+            return inpainted
+
+    monkeypatch.setattr(pipeline, "DiffuEraserAdapter", Refiner)
+    refined = _replace(config, engine="diffueraser", diffueraser_dir=tmp_path)
+    WatermarkRemovalPipeline(refined, runner=SimulatedProPainter()).run()
+    assert seen == [(tmp_path, None), "validated", FRAMES]
+    assert all(abs(_mean(frame, LOGO) - 60) < 6 for frame in _read_video(config.output_path))
+
+
+def test_diffueraser_needs_its_directory(config: PipelineConfig) -> None:
+    with pytest.raises(ValueError, match="diffueraser_dir"):
+        _replace(config, engine="diffueraser").validate()

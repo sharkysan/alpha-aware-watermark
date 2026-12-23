@@ -101,3 +101,10 @@ def test_a_new_file_is_created_and_line_breaks_are_refused(tmp_path: Path) -> No
     assert load_env_defaults(tmp_path / ".env").propainter_dir == "ProPainter"
     with pytest.raises(ValueError, match="line break"):
         save_env_values({DIR_ENV_VAR: "a\nOTHER=2"}, tmp_path / ".env")
+
+
+def test_diffueraser_paths_are_optional(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("WATERMARK_DIFFUERASER_DIR=D:\\DiffuEraser\n", encoding="utf-8")
+    stored = load_env_defaults(env)
+    assert (stored.diffueraser_dir, stored.diffueraser_python) == ("D:\\DiffuEraser", "")

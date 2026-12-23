@@ -23,7 +23,12 @@ from .checkpoints import CheckpointStore
 from .chunks import FrameChunk, iter_scene_chunks, plan_inpaint_segments
 from .color import OutputSettings, probe_color
 from .disk import ensure_pipeline_disk_space, estimate_disk_space
-from .infra import ProPainterAdapter, SubprocessCommandRunner, require_executable
+from .infra import (
+    DiffuEraserAdapter,
+    ProPainterAdapter,
+    SubprocessCommandRunner,
+    require_executable,
+)
 from .mask_providers import (
     DirectoryMaskProvider,
     FixedMaskProvider,
@@ -86,6 +91,11 @@ class WatermarkRemovalPipeline:
         self._mask_provider = mask_provider
         self._progress_reporter = progress_reporter or ignore_progress
         self._segmenter = segmenter
+        self._refiner = (
+            DiffuEraserAdapter(config.diffueraser_dir, self.runner, config.diffueraser_python)
+            if config.engine == "diffueraser" and config.diffueraser_dir is not None
+            else None
+        )
 
     def run(self) -> Path:
         self._report(0.01, "validation", "Validating configuration")
@@ -104,6 +114,8 @@ class WatermarkRemovalPipeline:
         self._preflight_disk_space(width, height, frame_count)
         inpainter = self._build_inpainter()
         inpainter.validate()
+        if self._refiner is not None:
+            self._refiner.validate()
 
         store = CheckpointStore(self.config) if self.config.resume else None
         if store is not None:
@@ -389,6 +401,16 @@ class WatermarkRemovalPipeline:
                     work.temp / "inpainted",
                     on_progress=self._inpaint_progress(done, share, message),
                 )
+                if self._refiner is not None:
+                    self._report(
+                        0.50 + 0.38 * (done + 0.5 * share),
+                        "refining",
+                        f"Painting new detail with DiffuEraser: part {number + 1}/{len(segments)}, "
+                        f"area {area + 1}/{len(rois)}",
+                    )
+                    result = self._refiner.refine(
+                        frames_dir, masks_dir, result, work.temp / "refined" / name
+                    )
                 if self.config.detail_recovery and self.config.recovery == "inpaint":
                     self._recover_detail(frames_dir, masks_dir, result, done + share)
                 skip = segment.process_start - segment.load_start
@@ -404,6 +426,7 @@ class WatermarkRemovalPipeline:
         return {
             "segment": asdict(segment),
             "roi": asdict(roi),
+            "engine": config.engine,
             "neighbor_length": config.neighbor_length,
             "ref_stride": config.ref_stride,
             "resize_ratio": config.resize_ratio,

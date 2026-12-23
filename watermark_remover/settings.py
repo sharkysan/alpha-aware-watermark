@@ -6,24 +6,30 @@ from pathlib import Path
 
 DIR_ENV_VAR = "WATERMARK_PROPAINTER_DIR"
 PYTHON_ENV_VAR = "WATERMARK_PROPAINTER_PYTHON"
+DIFFUERASER_DIR_ENV_VAR = "WATERMARK_DIFFUERASER_DIR"
+DIFFUERASER_PYTHON_ENV_VAR = "WATERMARK_DIFFUERASER_PYTHON"
 # Anchored to the project, not the working directory: the file names a program we execute.
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 
 @dataclass(frozen=True)
 class EnvDefaults:
-    """ProPainter path defaults used to pre-fill the UI after a restart."""
+    """Path defaults used to pre-fill the UI after a restart."""
 
     propainter_dir: str = ""
     propainter_python: str = ""
+    diffueraser_dir: str = ""
+    diffueraser_python: str = ""
 
 
 def load_env_defaults(env_path: Path | None = None) -> EnvDefaults:
-    """Read the ProPainter paths, letting real environment variables win over the file."""
+    """Read the paths, letting real environment variables win over the file."""
     file_values = _read_env_file(DEFAULT_ENV_FILE if env_path is None else env_path)
     return EnvDefaults(
         propainter_dir=_lookup(DIR_ENV_VAR, file_values),
         propainter_python=_lookup(PYTHON_ENV_VAR, file_values),
+        diffueraser_dir=_lookup(DIFFUERASER_DIR_ENV_VAR, file_values),
+        diffueraser_python=_lookup(DIFFUERASER_PYTHON_ENV_VAR, file_values),
     )
 
 

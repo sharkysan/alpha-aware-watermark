@@ -2,12 +2,14 @@ import inspect
 import warnings
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from watermark_remover.models import Region
 from watermark_remover.progress import PipelineProgress
+from watermark_remover.scenes import Scene
 from watermark_remover.ui import (
     APP_CSS,
     build_pipeline_config,
@@ -457,3 +459,93 @@ def test_mask_state_can_be_hashed_by_gradio(preview: MaskPreview) -> None:
     from gradio.utils import deep_hash
 
     assert deep_hash(preview) != deep_hash(replace(preview, file="key.png"))
+
+
+@pytest.fixture
+def review(preview: MaskPreview, tmp_path: Path) -> SimpleNamespace:
+    """A finished check of frames 10 to 59 with one box."""
+    span = Scene(10, 60)
+    return SimpleNamespace(
+        directory=tmp_path / "checked",
+        config=SimpleNamespace(
+            regions=preview.regions, selected_regions=preview.regions, key_mask=Path("key.png")
+        ),
+        span=span,
+        keyframe=12,
+        corrected={20},
+        covers=lambda parts: all(span.start <= p.start and p.end <= span.end for p in parts),
+        doubtful_places=lambda: [15, 40],
+        frame_rgb=lambda index: np.zeros((360, 640, 3), np.uint8),
+        mask=lambda index: np.full((360, 640), index, np.uint8),
+        close=lambda: None,
+    )
+
+
+def test_checked_masks_are_used_for_the_run(control_values, preview, review) -> None:
+    from watermark_remover.ui import _missing_input, _run_settings
+
+    control_values.update(
+        keyframe=12, mask_preview=replace(preview, file="key.png"), review=review
+    )
+    settings = _run_settings(control_values)
+    assert settings["mask_dir"] == review.directory
+    assert (settings["mask_source"], settings["key_mask"]) == ("region", None)
+    assert _missing_input({**control_values, "time_ranges": "0:01-0:02"}) is None
+    assert "times changed" in _missing_input({**control_values, "time_ranges": "0:01-0:03"})
+    moved = {"boxes": control_values["annotation"]["boxes"][1:]}
+    checked = {**control_values, "mask_preview": None, "annotation": moved}
+    assert "box changed" in _missing_input(checked)
+    own_masks = _run_settings({**control_values, "mask_dir": "masks"})
+    assert own_masks["mask_dir"] == "masks"
+
+
+@pytest.fixture
+def mask_handlers():
+    gr = pytest.importorskip("gradio")
+    from watermark_remover.ui_mask import MaskHandlers
+    from watermark_remover.ui_session import SessionStore
+
+    return MaskHandlers(gr, SessionStore(), lambda model: None, lambda values: None)
+
+
+def test_check_shows_frames_and_the_next_doubtful_place(mask_handlers, review) -> None:
+    shown, picture = mask_handlers.show_frame(review, 20, 60)
+    assert (shown.keyframe, shown.corrected, shown.reviewed) == (20, True, True)
+    assert picture.shape == (360, 640, 3)
+    assert mask_handlers.show_frame(review, 999, 60)[0].keyframe == 59
+    place, shown, _ = mask_handlers.show_next_place(review, 15, 60)
+    assert (place, shown.keyframe, shown.corrected) == (40, 40, False)
+
+
+def test_confirming_again_drops_the_check(mask_handlers, review, preview) -> None:
+    closed: list[bool] = []
+    review.close = lambda: closed.append(True)
+    checked = replace(preview, reviewed=True)
+    assert mask_handlers.describe(checked, review)[4] is review and not closed
+    assert mask_handlers.describe(preview, review)[4] is None and closed
+
+
+def test_checked_frames_are_edited_as_a_whole(preview: MaskPreview) -> None:
+    """There the mask can be at a wrong place, far from the watermark."""
+    assert painting_area(replace(preview, reviewed=True)) == Region(0, 0, 640, 360)
+
+
+def test_diffueraser_needs_a_directory_only_when_chosen(control_values) -> None:
+    from watermark_remover.ui import DIFFUERASER_ENGINE, _missing_input, _run_settings
+
+    assert _run_settings(control_values)["engine"] == "propainter"
+    chosen = {**control_values, "engine": DIFFUERASER_ENGINE, "diffueraser_dir": ""}
+    assert "DiffuEraser directory" in _missing_input(chosen)
+    chosen["diffueraser_dir"] = "DiffuEraser"
+    assert _missing_input(chosen) is None
+    config = build_pipeline_config(**_run_settings(chosen))
+    assert (config.engine, config.diffueraser_dir) == ("diffueraser", Path("DiffuEraser"))
+
+
+@pytest.mark.parametrize("label", ["H.264", "H.265:", "H.265 10-bit"])
+def test_every_format_in_the_ui_is_valid(control_values, label: str) -> None:
+    from watermark_remover.ui import FORMATS, _run_settings
+
+    chosen = next(name for name in FORMATS if name.startswith(label))
+    config = build_pipeline_config(**_run_settings({**control_values, "output_format": chosen}))
+    assert config.output_format == FORMATS[chosen]

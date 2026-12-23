@@ -23,7 +23,14 @@ from .presets import preset_values
 from .progress import PipelineProgress, ProgressReporter
 from .review import MaskReview
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS, Sam21Segmenter, sam_available
-from .settings import DIR_ENV_VAR, PYTHON_ENV_VAR, load_env_defaults, save_env_values
+from .settings import (
+    DIFFUERASER_DIR_ENV_VAR,
+    DIFFUERASER_PYTHON_ENV_VAR,
+    DIR_ENV_VAR,
+    PYTHON_ENV_VAR,
+    load_env_defaults,
+    save_env_values,
+)
 from .subtitle_finder import find_subtitles
 from .time_ranges import TimeRange, frames_in_ranges, parse_time_ranges
 from .ui_desktop import choose_folder, detect_gpu_name, open_path
@@ -73,6 +80,8 @@ SAM_SOURCE = "SAM 2.1: exact shape, tracked through the video"
 REGION_SOURCE = "Rectangle: the whole box in every frame"
 FULL_RECOVERY = "Inpaint the full mask (recommended)"
 ANALYTIC_RECOVERY = "Alpha recovery first (only for moving or flickering marks)"
+PROPAINTER_ENGINE = "ProPainter (recommended)"
+DIFFUERASER_ENGINE = "ProPainter, then DiffuEraser (slower, paints more detail)"
 FORMATS = {
     "H.264: plays everywhere": "h264",
     "H.265: smaller files": "h265",
@@ -132,6 +141,9 @@ def build_pipeline_config(
     output_format: str = "h264",
     quality: float = 18,
     resume: bool = False,
+    engine: str = "propainter",
+    diffueraser_dir: str | Path | None = None,
+    diffueraser_python: str | Path | None = None,
 ) -> PipelineConfig:
     """Translate UI values into the same PipelineConfig used by the CLI."""
     input_path = Path(input_video).expanduser()
@@ -160,6 +172,9 @@ def build_pipeline_config(
         keyframe=int(keyframe),
         frame_range=frame_range,
         time_ranges=tuple(time_ranges),
+        engine=engine,
+        diffueraser_dir=_optional_path(diffueraser_dir),
+        diffueraser_python=_optional_path(diffueraser_python),
         recovery=recovery,
         detail_recovery=detail_recovery,
         temporal_radius=int(temporal_radius),
@@ -527,6 +542,10 @@ class _Handlers:
             save_debug=values["save_debug"],
             use_sam=values["mask_source"] == SAM_SOURCE and not values["mask_dir"],
             output_format=FORMATS[values["output_format"]],
+            diffueraser_dir=values["diffueraser_dir"] or ""
+            if values["engine"] == DIFFUERASER_ENGINE
+            else None,
+            diffueraser_python=values["diffueraser_python"],
         )
         verdict = "All Good" if report.ready else "Needs Attention"
         marker = "preflight-ok" if report.ready else "preflight-bad"
@@ -749,18 +768,24 @@ class _Handlers:
         session.log.clear()
         return render_log(session.log)
 
-    def save_paths(self, directory: str, python: str) -> None:
-        """Remember the ProPainter paths for the next start."""
+    def save_paths(
+        self, directory: str, python: str, refiner_directory: str, refiner_python: str
+    ) -> None:
+        """Remember the paths for the next start."""
         gr = self.gr
         folder, program = _optional_path(directory), _optional_path(python)
         if folder is None or not (folder / "inference_propainter.py").is_file():
             raise gr.Error("This is not a ProPainter directory: inference_propainter.py is missing.")
         if program is not None and not program.is_file():
             raise gr.Error("The Python executable does not exist.")
+        paths = {DIR_ENV_VAR: str(folder), PYTHON_ENV_VAR: str(program or "")}
+        # Without DiffuEraser, its lines do not clutter the file.
+        refiner = _optional_path(refiner_directory)
+        if refiner is not None:
+            paths[DIFFUERASER_DIR_ENV_VAR] = str(refiner)
+            paths[DIFFUERASER_PYTHON_ENV_VAR] = str(_optional_path(refiner_python) or "")
         try:
-            file = save_env_values(
-                {DIR_ENV_VAR: str(folder), PYTHON_ENV_VAR: str(program or "")}
-            )
+            file = save_env_values(paths)
         except (OSError, ValueError) as exc:
             raise gr.Error(f"The paths could not be saved. {exc}") from exc
         gr.Info(f"Saved in {file}. The paths are filled in at the next start.")
@@ -824,6 +849,8 @@ def _missing_input(values: dict[str, Any]) -> str | None:
         return "Upload a video first."
     if not str(values["propainter_dir"] or "").strip():
         return "Set the ProPainter directory in the Settings tab first."
+    if values["engine"] == DIFFUERASER_ENGINE and not str(values["diffueraser_dir"] or "").strip():
+        return "Set the DiffuEraser directory in the Settings tab first, or choose ProPainter."
     if not values["mask_dir"] and not _selected_regions(values["annotation"], values["mode"]):
         return "Drag a box around the watermark first."
     preview: MaskPreview | None = values["mask_preview"]
@@ -881,6 +908,8 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "save_debug",
         "quality",
         "resume",
+        "diffueraser_dir",
+        "diffueraser_python",
     )
     review: MaskReview | None = values["review"]
     mask_dir = values["mask_dir"] or (review.directory if review is not None else None)
@@ -896,6 +925,7 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "mask_source": "sam" if use_sam else "region",
         "recovery": "analytic" if values["recovery"] == ANALYTIC_RECOVERY else "inpaint",
         "output_format": FORMATS[values["output_format"]],
+        "engine": "diffueraser" if values["engine"] == DIFFUERASER_ENGINE else "propainter",
     }
 
 
@@ -1177,6 +1207,25 @@ def _build_settings_tab(gr: Any, ui: dict[str, Any]) -> None:
                     value=True,
                     info="Computes the true picture from the opacity instead of inventing it.",
                 )
+                ui["engine"] = gr.Radio(
+                    [PROPAINTER_ENGINE, DIFFUERASER_ENGINE],
+                    value=PROPAINTER_ENGINE,
+                    label="Engine",
+                    info="DiffuEraser can help under opaque logos and subtitles. It invents "
+                    "detail, and needs its own installation and about 8 GB of free GPU memory.",
+                )
+                ui["diffueraser_dir"] = gr.Textbox(
+                    label="DiffuEraser directory",
+                    value=stored.diffueraser_dir,
+                    placeholder=r"C:\Work\DiffuEraser",
+                    visible=False,
+                )
+                ui["diffueraser_python"] = gr.Textbox(
+                    label="DiffuEraser Python executable",
+                    value=stored.diffueraser_python,
+                    placeholder="Leave blank to use the Python that runs this UI",
+                    visible=False,
+                )
                 ui["alpha_inpaint_threshold"] = gr.Slider(
                     0.0, 1.0, value=0.55, step=0.01, label="Alpha inpaint threshold", visible=False
                 )
@@ -1394,6 +1443,9 @@ CONTROL_NAMES = (
     "output_format",
     "quality",
     "resume",
+    "engine",
+    "diffueraser_dir",
+    "diffueraser_python",
 )
 ANALYTIC_CONTROLS = ("alpha_inpaint_threshold", "analytic_confidence_min", "motion_compensation")
 
@@ -1625,7 +1677,22 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
 
     ui["browse"].click(handlers.browse, ui["output_dir"], ui["output_dir"])
     ui["save_paths"].click(
-        handlers.save_paths, [ui["propainter_dir"], ui["propainter_python"]], None
+        handlers.save_paths,
+        [
+            ui[name]
+            for name in (
+                "propainter_dir",
+                "propainter_python",
+                "diffueraser_dir",
+                "diffueraser_python",
+            )
+        ],
+        None,
+    )
+    ui["engine"].change(
+        lambda engine: [gr.update(visible=engine == DIFFUERASER_ENGINE)] * 2,
+        ui["engine"],
+        [ui["diffueraser_dir"], ui["diffueraser_python"]],
     )
     ui["open_output"].click(handlers.open_output, ui["output_dir"], None)
     ui["play"].click(handlers.play, ui["last_output"], None)
