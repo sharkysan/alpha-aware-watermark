@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml"><img src="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/version-2.2.0-2257e7" alt="Version 2.2.0">
+  <img src="https://img.shields.io/badge/version-2.2.1-2257e7" alt="Version 2.2.1">
   <img src="https://img.shields.io/badge/python-3.10%20to%203.13-2257e7" alt="Python 3.10 to 3.13">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2257e7" alt="MIT licence"></a>
 </p>
@@ -227,6 +227,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 | [`UI.md`](UI.md) | User interface and settings |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Modules, memory, disk space and tests |
 | [`CHECKPOINTS.md`](CHECKPOINTS.md) | Resuming interrupted runs |
+| [`RELEASE_NOTES_2.2.1.md`](RELEASE_NOTES_2.2.1.md) | Changes in version 2.2.1 |
 | [`RELEASE_NOTES_2.2.0.md`](RELEASE_NOTES_2.2.0.md) | Changes in version 2.2.0 |
 | [`RELEASE_NOTES_2.1.0.md`](RELEASE_NOTES_2.1.0.md) | Changes in version 2.1.0 |
 | [`RELEASE_NOTES_2.0.0.md`](RELEASE_NOTES_2.0.0.md) | Changes in version 2.0.0 |
