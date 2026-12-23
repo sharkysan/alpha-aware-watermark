@@ -4,7 +4,6 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,23 +14,25 @@ from .batch import BatchItem, find_videos, run_batch
 from .cancellation import CancelToken
 from .cli import config_to_args
 from .color import MAX_QUALITY
+from .comparison import make_browser_copy, make_comparison
+from .infra import SubprocessCommandRunner
 from .models import PipelineConfig, Region
 from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .presets import preset_values
-from .progress import ProgressReporter
+from .progress import PipelineProgress, ProgressReporter
+from .review import MaskReview
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS, Sam21Segmenter, sam_available
 from .settings import DIR_ENV_VAR, PYTHON_ENV_VAR, load_env_defaults, save_env_values
+from .subtitle_finder import find_subtitles
 from .time_ranges import TimeRange, frames_in_ranges, parse_time_ranges
 from .ui_desktop import choose_folder, detect_gpu_name, open_path
+from .ui_mask import EDITOR_OUTPUTS, JOB_OUTPUTS, MaskHandlers
 from .ui_media import (
     PAINT_COLOR,
     PAINT_OPACITY,
     MaskPreview,
     VideoInfo,
-    blend_mask_preview,
-    corrected_mask,
-    editor_value,
     read_frame_rgb,
     read_thumbnails,
     read_video_info,
@@ -49,11 +50,19 @@ from .ui_render import (
     render_mask_title,
     render_progress,
     render_report_summary,
+    render_review_summary,
     render_run_status,
     render_step,
 )
 from .ui_session import RunSnapshot, SessionStore
-from .ui_theme import APP_CSS, APP_HEAD, FAVICON, build_theme
+from .ui_theme import (
+    APP_CSS,
+    APP_HEAD,
+    COMPARE_HTML,
+    COMPARE_JS,
+    FAVICON,
+    build_theme,
+)
 
 DEFAULT_OUTPUT_DIR = "./outputs"
 TEST_SECONDS = 2.0
@@ -345,6 +354,7 @@ class _Handlers:
         self.annotator = annotator
         self.sessions = SessionStore()
         self._segmenter: Sam21Segmenter | None = None
+        self.mask = MaskHandlers(gr, self.sessions, self.segmenter, self._check_config)
 
     def segmenter(self, model: str) -> Sam21Segmenter:
         """Keep one model loaded, so repeated previews are quick."""
@@ -353,6 +363,13 @@ class _Handlers:
                 self._segmenter.close()
             self._segmenter = Sam21Segmenter(model)
         return self._segmenter
+
+    def _check_config(self, values: dict[str, Any]) -> PipelineConfig:
+        """Return the configuration for the check of the mask, which needs no ProPainter yet."""
+        problem = _missing_input({**values, "propainter_dir": "unused"})
+        if problem:
+            raise self.gr.Error(problem)
+        return build_pipeline_config(**_run_settings({**values, "review": None}))
 
     # Input video and keyframe
 
@@ -439,18 +456,23 @@ class _Handlers:
                 "movement need a box drawn by hand."
             )
             return gr.skip(), gr.skip(), gr.skip()
-        boxes = [
-            {
-                "xmin": region.x,
-                "ymin": region.y,
-                "xmax": region.x + region.width,
-                "ymax": region.y + region.height,
-                "label": "Watermark",
-                "color": (47, 139, 255),
-            }
-            for region in (regions[:1] if mode == SINGLE_MODE else regions)
-        ]
-        return {**annotation, "boxes": boxes}, None, None
+        chosen = regions[:1] if mode == SINGLE_MODE else regions
+        return {**annotation, "boxes": [_box(region) for region in chosen]}, None, None
+
+    def find_subtitles(self, info: VideoInfo | None) -> tuple[Any, ...]:
+        """Suggest a box around the subtitles and go to a frame that shows some."""
+        gr = self.gr
+        if info is None:
+            raise gr.Error("Upload a video first.")
+        found = find_subtitles(Path(info.path))
+        if found is None:
+            gr.Info(
+                "No subtitles found. The search looks for centred text that changes; draw a box "
+                "by hand for other text."
+            )
+            return tuple(gr.skip() for _ in range(6))
+        annotation = {"image": None, "boxes": [_box(found.region)]}
+        return (found.keyframe, *self.show_keyframe(info, found.keyframe, annotation))
 
     def confirm_region(
         self,
@@ -480,55 +502,19 @@ class _Handlers:
                 rows = slice(region.y, region.y + region.height)
                 mask[rows, region.x : region.x + region.width] = 255
         preview = MaskPreview(frame, mask, int(keyframe), tuple(selected))
-        return preview, self.show_mask(preview, opacity)
+        return preview, self.mask.show_mask(preview, opacity)
 
-    @staticmethod
-    def show_mask(preview: MaskPreview | None, opacity: float) -> Any:
-        if preview is None:
-            return None
-        return blend_mask_preview(preview.frame, preview.mask, opacity)
-
-    # Mask correction by hand
-
-    def describe_mask(self, preview: MaskPreview | None) -> tuple[Any, ...]:
-        """Show the finished mask, and offer the correction as soon as there is one."""
-        corrected = preview is not None and preview.file is not None
-        return (render_mask_title(corrected), *self.close_editor(preview))
-
-    def close_editor(self, preview: MaskPreview | None) -> tuple[Any, ...]:
+    def toggle_comparison(self, shown: bool) -> tuple[Any, ...]:
+        """Switch between the finished video and the before/after view."""
         gr = self.gr
+        label = "Before / After" if shown else "Result Only"
         return (
-            gr.update(visible=True, interactive=preview is not None),
-            gr.update(visible=True),
-            gr.update(visible=False),
+            not shown,
+            gr.update(value=label),
+            gr.update(visible=shown),
+            gr.update(visible=not shown),
         )
 
-    def open_editor(self, preview: MaskPreview | None) -> tuple[Any, ...]:
-        gr = self.gr
-        if preview is None:
-            raise gr.Error("Confirm the region first.")
-        return (
-            editor_value(preview),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=True),
-        )
-
-    def apply_correction(
-        self, preview: MaskPreview | None, drawing: dict[str, Any] | None, opacity: float
-    ) -> tuple[Any, Any]:
-        """Keep the painted mask and save it as the image that the run will use."""
-        gr = self.gr
-        if preview is None:
-            raise gr.Error("Confirm the region first.")
-        mask = corrected_mask(preview, drawing)
-        if not mask.any():
-            raise gr.Error("The mask is empty. Paint over the watermark first.")
-        file = Path(tempfile.mkdtemp(prefix="alpha_wm_mask_")) / "keyframe_mask.png"
-        if not cv2.imwrite(str(file), mask):
-            raise gr.Error(f"The mask could not be saved to {file}.")
-        result = replace(preview, mask=mask, file=str(file))
-        return result, self.show_mask(result, opacity)
 
     # Preflight and command line
 
@@ -585,27 +571,60 @@ class _Handlers:
         if not use_sam and self._segmenter is not None:
             self._segmenter.close()
 
+        comparison: list[str] = []
+        playable: list[str] = []
+
         def job(report: ProgressReporter, cancel: CancelToken) -> tuple[str, str, str]:
-            return process_video(
+            result = process_video(
                 progress_reporter=report, cancel=cancel, segmenter=segmenter, **settings
             )
+            report(PipelineProgress(1.0, "preview", "Preparing the before/after view"))
+            folder = Path(tempfile.mkdtemp(prefix="alpha_wm_compare_"))
+            runner, video = SubprocessCommandRunner(cancel), Path(result[0])
+            try:
+                if settings["output_format"] != "h264":
+                    copy = make_browser_copy(video, folder / video.name, runner)
+                    playable.append(str(copy))
+                view = make_comparison(
+                    Path(settings["input_video"]),
+                    video,
+                    folder / "compare.mp4",
+                    runner,
+                    settings.get("frame_range"),
+                )
+            except RuntimeError as exc:
+                # The result is finished; only the view is missing.
+                report(PipelineProgress(1.0, "preview", f"No before/after view: {exc}"))
+            else:
+                comparison.append(str(view))
+            return result
 
         for snapshot in session.run(job):
-            yield self._run_outputs(
-                snapshot, render_log(session.log), test, resumable=bool(settings["resume"])
+            outputs = self._run_outputs(
+                snapshot,
+                render_log(session.log),
+                test,
+                resumable=bool(settings["resume"]),
+                playable=playable[0] if playable else None,
             )
+            if snapshot.state == "done" and comparison:
+                yield (*outputs, comparison[0], gr.update(interactive=True))
+            else:
+                yield (*outputs, gr.skip(), gr.skip())
 
     def _run_outputs(
-        self, snapshot: RunSnapshot, log: str, test: bool, *, resumable: bool = False
+        self,
+        snapshot: RunSnapshot,
+        log: str,
+        test: bool,
+        *,
+        resumable: bool = False,
+        playable: str | None = None,
     ) -> tuple[Any, ...]:
         gr = self.gr
         running = snapshot.state == "running"
         progress = render_progress(snapshot.fraction, snapshot.message, snapshot.elapsed, running)
-        buttons = (
-            gr.update(interactive=not running),
-            gr.update(interactive=not running),
-            gr.update(interactive=running),
-        )
+        buttons = [gr.update(interactive=not running)] * 3 + [gr.update(interactive=running)]
         if snapshot.state != "done" or snapshot.video is None or snapshot.report is None:
             titles = {
                 "running": "Testing a short part" if test else "Processing",
@@ -625,7 +644,8 @@ class _Handlers:
                 "Test finished",
                 "Happy with it? Start Processing runs the whole video with the same settings.",
             )
-            return (progress, log, status, *buttons, snapshot.video, *[gr.skip()] * 6)
+            shown = playable or snapshot.video
+            return (progress, log, status, *buttons, shown, *[gr.skip()] * 6)
 
         rows = read_report_rows(snapshot.report)
         output = Path(snapshot.video)
@@ -640,7 +660,7 @@ class _Handlers:
             log,
             status,
             *buttons,
-            _servable_copy(snapshot.video),
+            playable or _servable_copy(snapshot.video),
             snapshot.video,
             gr.update(interactive=True),
             gr.update(interactive=True),
@@ -666,8 +686,11 @@ class _Handlers:
         source = Path(folder.strip()).expanduser()
         try:
             videos = find_videos(source)
-            settings = _run_settings(values)
-            settings["mask_dir"] = None  # Per-frame masks belong to a single video.
+            # Per-frame masks belong to a single video.
+            settings = _run_settings({**values, "review": None})
+            settings["mask_dir"] = None
+            if values["review"] is not None:
+                settings["key_mask"] = values["review"].config.key_mask
             template = build_pipeline_config(**settings)
         except ValueError as exc:
             raise gr.Error(str(exc)) from exc
@@ -768,6 +791,18 @@ class _Handlers:
         open_path(Path(result).parent if folder else Path(result))
 
 
+def _box(region: Region) -> dict[str, Any]:
+    """Return a region in the format of the box selector."""
+    return {
+        "xmin": region.x,
+        "ymin": region.y,
+        "xmax": region.x + region.width,
+        "ymax": region.y + region.height,
+        "label": "Watermark",
+        "color": (47, 139, 255),
+    }
+
+
 def _output_path(value: str | None) -> Path:
     return Path((value or "").strip() or DEFAULT_OUTPUT_DIR).expanduser().resolve()
 
@@ -801,8 +836,17 @@ def _missing_input(values: dict[str, Any]) -> str | None:
     except ValueError as exc:
         return f"Check the times under Remove Only Between: {exc}."
     info: VideoInfo = values["video"]
-    if not frames_in_ranges(ranges, info.fps, info.frame_count):
+    parts = frames_in_ranges(ranges, info.fps, info.frame_count)
+    if not parts:
         return "None of the times under Remove Only Between is inside this video."
+    review: MaskReview | None = values["review"]
+    if review is not None and not values["mask_dir"]:
+        regions = tuple(_selected_regions(values["annotation"], values["mode"]))
+        if review.config.regions != regions:
+            return "The box changed after the check. Confirm the region again."
+        # A container can overstate its length by a few frames.
+        if ranges and not review.covers(parts):
+            return "The times changed after the check. Confirm the region and check again."
     return None
 
 
@@ -838,13 +882,16 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "quality",
         "resume",
     )
-    use_sam = values["mask_source"] == SAM_SOURCE and not values["mask_dir"]
+    review: MaskReview | None = values["review"]
+    mask_dir = values["mask_dir"] or (review.directory if review is not None else None)
+    use_sam = values["mask_source"] == SAM_SOURCE and not mask_dir
     return {
         **{name: values[name] for name in passthrough},
+        "mask_dir": mask_dir,
         "input_video": values["video"].path,
         "output_dir": _output_path(values["output_dir"]),
         "regions": _selected_regions(values["annotation"], values["mode"]),
-        "key_mask": _key_mask(values),
+        "key_mask": None if mask_dir else _key_mask(values),
         "time_ranges": parse_time_ranges(values["time_ranges"] or ""),
         "mask_source": "sam" if use_sam else "region",
         "recovery": "analytic" if values["recovery"] == ANALYTIC_RECOVERY else "inpaint",
@@ -944,8 +991,10 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
     with gr.Column(elem_classes=["card"]):
         with gr.Row(elem_classes=["card-head"]):
             gr.HTML(render_step(5, "Select Watermark Region"))
-            ui["find"] = gr.Button("Find Logo", size="sm", elem_classes=["i-find"])
             ui["reset"] = gr.Button("Reset", size="sm", elem_classes=["i-reset"])
+        with gr.Row(elem_id="finders"):
+            ui["find"] = gr.Button("Find Logo", size="sm", elem_classes=["i-find"])
+            ui["find_subtitles"] = gr.Button("Find Subtitles", size="sm", elem_classes=["i-text"])
         ui["annotation"] = annotator(
             value=None,
             image_type="numpy",
@@ -975,7 +1024,7 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
         ui["confirm"] = gr.Button("Confirm Region", elem_id="confirm", elem_classes=["i-check"])
         with gr.Column(elem_classes=["divider"]):
             with gr.Row(elem_classes=["card-head"]):
-                ui["mask_title"] = gr.HTML(render_mask_title(corrected=False))
+                ui["mask_title"] = gr.HTML(render_mask_title(None))
                 ui["edit_mask"] = gr.Button(
                     "Edit Mask", size="sm", interactive=False, elem_classes=["i-brush"]
                 )
@@ -995,6 +1044,17 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
                     label="Mask Opacity",
                     elem_id="opacity",
                 )
+                ui["check"] = gr.Button(
+                    "Check Mask in Whole Video", interactive=False, elem_classes=["i-main"]
+                )
+                with gr.Column(visible=False, elem_id="review") as review:
+                    ui["review_frame"] = gr.Slider(
+                        0, 1, value=0, step=1, label="Frame", elem_id="review-frame"
+                    )
+                    with gr.Row(elem_classes=["card-head"]):
+                        ui["review_summary"] = gr.HTML(render_review_summary([]))
+                        ui["next_place"] = gr.Button("Next Place", size="sm")
+                ui["review_box"] = review
             with gr.Column(visible=False) as editor:
                 ui["mask_editor"] = gr.ImageEditor(
                     show_label=False,
@@ -1022,9 +1082,22 @@ def _build_region_column(gr: Any, annotator: Any, ui: dict[str, Any]) -> None:
 
 def _build_output_column(gr: Any, ui: dict[str, Any]) -> None:
     with gr.Column(elem_classes=["card"]):
-        gr.HTML(render_step(6, "Output Preview", '<span class="pill">Preview (processed)</span>'))
+        with gr.Row(elem_classes=["card-head"]):
+            gr.HTML(
+                render_step(6, "Output Preview", '<span class="pill">Preview (processed)</span>')
+            )
+            ui["compare"] = gr.Button(
+                "Before / After", size="sm", interactive=False, elem_classes=["i-compare"]
+            )
         ui["result"] = gr.Video(
             show_label=False, interactive=False, container=False, buttons=[], elem_id="result"
+        )
+        with gr.Column(visible=False) as view:
+            gr.HTML(html_template=COMPARE_HTML, js_on_load=COMPARE_JS, elem_id="comparison")
+        ui["compare_view"] = view
+        # Drawn by the view above, which needs it in the page but not in sight.
+        ui["compare_source"] = gr.Video(
+            interactive=False, visible="hidden", buttons=[], elem_id="compare-source"
         )
     with gr.Column(elem_classes=["card"]):
         gr.HTML(render_step(7, "Progress"))
@@ -1263,6 +1336,8 @@ def build_app() -> Any:
         gr.HTML(render_header(detect_gpu_name()))
         ui["video"] = gr.State(None)
         ui["mask_preview"] = gr.State(None)
+        ui["review"] = gr.State(None, delete_callback=lambda kept: kept and kept.close())
+        ui["comparing"] = gr.State(False)
         ui["last_output"] = gr.State(None)
         with gr.Tabs(elem_id="tabs"):
             with gr.Tab("Main"):
@@ -1290,6 +1365,7 @@ CONTROL_NAMES = (
     "video",
     "annotation",
     "mask_preview",
+    "review",
     "time_ranges",
     "mode",
     "keyframe",
@@ -1345,6 +1421,15 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
         folder, output = data[ui["batch_folder"]], data[ui["batch_output"]]
         yield from handlers.start_batch(named(data), folder, output, request.session_hash)
 
+    def check(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        values = {**named(data), "opacity": data[ui["opacity"]]}
+        yield from handlers.mask.check(values, request.session_hash)
+
+    def apply_mask(data: dict[Any, Any], request: Any) -> Iterator[tuple[Any, ...]]:
+        values = {**named(data), "opacity": data[ui["opacity"]]}
+        drawing = data[ui["mask_editor"]]
+        yield from handlers.mask.apply_correction(values, drawing, request.session_hash)
+
     def stop_batch(request: Any) -> Any:
         return handlers.stop_batch(request.session_hash)
 
@@ -1357,7 +1442,7 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
     def leave(request: Any) -> None:
         handlers.sessions.discard(request.session_hash)
 
-    for handler in (start, test, start_batch, stop_batch, stop, clear_log, leave):
+    for handler in (start, test, start_batch, check, apply_mask, stop_batch, stop, clear_log, leave):
         handler.__annotations__["request"] = gr.Request
 
     def pick_thumbnail(event: Any, info: VideoInfo | None) -> Any:
@@ -1412,6 +1497,9 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
         [ui["video"], ui["annotation"], ui["mode"]],
         [ui["annotation"], ui["mask_preview"], ui["mask_image"]],
     )
+    ui["find_subtitles"].click(
+        handlers.find_subtitles, ui["video"], [ui["keyframe"], *keyframe_outputs]
+    )
     ui["confirm"].click(
         handlers.confirm_region,
         [
@@ -1431,21 +1519,62 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
         concurrency_limit=1,
     )
     ui["opacity"].release(
-        handlers.show_mask, [ui["mask_preview"], ui["opacity"]], ui["mask_image"]
+        handlers.mask.show_mask, [ui["mask_preview"], ui["opacity"]], ui["mask_image"]
     )
 
-    editor_outputs = [ui[name] for name in ("edit_mask", "mask_view", "mask_edit")]
+    editor_outputs = [ui[name] for name in EDITOR_OUTPUTS]
+    job_outputs = [ui[name] for name in JOB_OUTPUTS]
+    frame_inputs = [ui["review"], ui["review_frame"], ui["opacity"]]
+    frame_outputs = [ui["mask_preview"], ui["mask_image"]]
     ui["mask_preview"].change(
-        handlers.describe_mask, ui["mask_preview"], [ui["mask_title"], *editor_outputs]
+        handlers.mask.describe,
+        [ui["mask_preview"], ui["review"]],
+        [
+            ui["mask_title"],
+            *editor_outputs,
+            *(ui[name] for name in ("review", "review_box", "review_summary", "next_place", "check")),
+        ],
+        show_progress="hidden",
     )
     ui["edit_mask"].click(
-        handlers.open_editor, ui["mask_preview"], [ui["mask_editor"], *editor_outputs]
+        handlers.mask.open_editor, ui["mask_preview"], [ui["mask_editor"], *editor_outputs]
     )
-    ui["cancel_mask"].click(handlers.close_editor, ui["mask_preview"], editor_outputs)
+    ui["cancel_mask"].click(handlers.mask.close_editor, ui["mask_preview"], editor_outputs)
     ui["apply_mask"].click(
-        handlers.apply_correction,
-        [ui["mask_preview"], ui["mask_editor"], ui["opacity"]],
-        [ui["mask_preview"], ui["mask_image"]],
+        apply_mask,
+        controls | {ui["mask_editor"], ui["opacity"]},
+        job_outputs,
+        concurrency_id="gpu",
+        concurrency_limit=1,
+        show_progress="hidden",
+    )
+    ui["check"].click(
+        check,
+        controls | {ui["opacity"]},
+        job_outputs,
+        concurrency_id="gpu",
+        concurrency_limit=1,
+        show_progress="hidden",
+    )
+    # While the slider moves, only the newest position is worth showing.
+    ui["review_frame"].input(
+        handlers.mask.show_frame,
+        frame_inputs,
+        frame_outputs,
+        trigger_mode="always_last",
+        show_progress="hidden",
+    )
+    ui["next_place"].click(
+        handlers.mask.show_next_place,
+        frame_inputs,
+        [ui["review_frame"], *frame_outputs],
+        show_progress="hidden",
+    )
+    ui["compare"].click(
+        handlers.toggle_comparison,
+        ui["comparing"],
+        [ui["comparing"], ui["compare"], ui["result"], ui["compare_view"]],
+        show_progress="hidden",
     )
 
     run_outputs = [
@@ -1456,6 +1585,7 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
             "run_status",
             "start",
             "test",
+            "check",
             "stop",
             "result",
             "last_output",
@@ -1464,6 +1594,8 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
             "report_summary",
             "report_table",
             "report_file",
+            "compare_source",
+            "compare",
         )
     ]
     for button, handler in (("start", start), ("test", test)):

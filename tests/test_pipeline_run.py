@@ -193,7 +193,7 @@ def test_resume_skips_finished_inpainting_parts(config: PipelineConfig) -> None:
     assert runner.inpaint_count == 1
     assert any("Reusing the finished part" in update.message for update in updates)
     assert _removed(config) == [index < 4 or index >= 8 for index in range(FRAMES)]
-    assert not any((config.output_path.parent / ".alpha_wm_checkpoints").iterdir())
+    assert not (config.output_path.parent / ".alpha_wm_checkpoints").exists()
 
 
 def test_other_inpainting_settings_do_not_reuse_parts(config: PipelineConfig) -> None:

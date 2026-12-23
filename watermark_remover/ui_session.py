@@ -104,7 +104,7 @@ class UiSession:
             video, report, message = outcome
             snapshot.state, snapshot.fraction, snapshot.message = "done", 1.0, message
             snapshot.video, snapshot.report = video, report
-            self.add_log(f"Saved: {video}", "ok")
+            self.add_log(f"Saved: {video}" if video else message, "ok")
         return snapshot
 
 

@@ -20,6 +20,8 @@ _ICONS = {
     "stop": '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
     "check": '<path d="m4.5 12.5 5 5 10-11"/>',
     "brush": '<path d="M9.500 14.500 19.200 4.800a1.700 1.700 0 0 0-2.400-2.400L7 12.100M9.500 14.500a3.500 3.500 0 0 1-3.500 6c-1.500 0-3-.5-3.500-1 1.500-.3 1.500-1.500 1.500-2.500a3 3 0 0 1 3-4.900z"/>',
+    "text": '<path d="M4 7V4.500h16V7M12 4.500v15M9 19.500h6"/>',
+    "compare": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 2.500v19"/>',
     "find": '<circle cx="10.500" cy="10.500" r="6.500"/><path d="m15.500 15.500 5 5M10.500 7.500v6M7.500 10.500h6"/>',
     "reset": '<path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/>',
     "folder": '<path d="M3 6.5A1.5 1.5 0 0 1 4.500 5H9l2 2.500h8.500A1.500 1.500 0 0 1 21 9v9a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18z"/>',
@@ -68,6 +70,20 @@ APP_CSS = "\n".join(
         _icon_rules(),
     ]
 )
+COMPARE_JS = (ASSETS / "compare.js").read_text(encoding="utf-8")
+COMPARE_HTML = """
+<div class="comparison">
+  <canvas></canvas>
+  <span class="edge" aria-hidden="true"></span>
+  <input class="divider-handle" type="range" min="0" max="100" step="0.1" value="50"
+    aria-label="Divider between before and after">
+</div>
+<div class="comparison-sides" aria-hidden="true"><span>◂ Before</span><span>After ▸</span></div>
+<div class="comparison-bar">
+  <button type="button" class="toggle">Play</button>
+  <input class="position" type="range" min="0" max="1000" value="0" aria-label="Position in the video">
+</div>
+"""
 LOGO_SVG = (ASSETS / "logo.svg").read_text(encoding="utf-8")
 FAVICON = ASSETS / "favicon.png"
 

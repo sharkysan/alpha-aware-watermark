@@ -14,6 +14,7 @@ from .models import PipelineConfig, QualityMetrics
 
 CHECKPOINT_ALGORITHM_VERSION = 3
 _SAMPLE_BYTES = 1024 * 1024
+DEFAULT_FOLDER = ".alpha_wm_checkpoints"
 
 
 class CheckpointStore:
@@ -115,6 +116,8 @@ class CheckpointStore:
         """Remove checkpoint data after a fully successful pipeline run."""
         if self.root.exists():
             shutil.rmtree(self.root)
+        if self.root.parent.name == DEFAULT_FOLDER and not any(self.root.parent.iterdir()):
+            self.root.parent.rmdir()
 
     def _manifest_matches(self) -> bool:
         try:
@@ -174,7 +177,7 @@ def _checkpoint_root(config: PipelineConfig) -> Path:
     parent = (
         config.checkpoint_dir.expanduser()
         if config.checkpoint_dir is not None
-        else config.output_path.parent / ".alpha_wm_checkpoints"
+        else config.output_path.parent / DEFAULT_FOLDER
     )
     # The hash keeps videos with equal names apart, and the name can never leave the parent.
     source = str(config.input_path.expanduser().resolve())

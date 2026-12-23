@@ -13,6 +13,9 @@ from .disk import estimate_disk_space
 from .sam21 import sam_available
 from .video import probe_video
 
+# Importing PyTorch can take a minute on a busy computer.
+ENVIRONMENT_SECONDS = 120
+
 
 @dataclass(frozen=True)
 class UiPreflightReport:
@@ -164,9 +167,14 @@ def _check_propainter_environment(
             check=True,
             text=True,
             capture_output=True,
-            timeout=30,
+            timeout=ENVIRONMENT_SECONDS,
         )
-    except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        return "No answer yet", (
+            f"ProPainter Python did not answer within {ENVIRONMENT_SECONDS} seconds. The computer "
+            "may be busy; check again."
+        )
+    except (subprocess.CalledProcessError, OSError) as exc:
         stderr = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)
         detail = str(stderr).strip().splitlines()[-1] if str(stderr).strip() else str(exc)
         return "Import check failed", f"ProPainter Python environment is not ready: {detail}"

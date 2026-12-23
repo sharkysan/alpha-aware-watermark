@@ -44,11 +44,15 @@ def extract_frames(
         filters.append(f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS")
         limit = ["-frames:v", str(end - start)]
     # FFmpeg reads untagged video as BT.601, but players show HD video as BT.709.
-    filters.append(f"scale=in_color_matrix={(color or ColorInfo()).scale_matrix}")
+    matrix = (color or ColorInfo()).scale_matrix
+    quality: list[str] = []
     if suffix == ".png":
+        filters.append(f"scale=in_color_matrix={matrix}")
         filters.append(f"format={'rgb48be' if deep else 'rgb24'}")
-        quality: list[str] = []
     else:
+        # A JPEG always uses BT.601 and the full range.
+        filters.append(f"scale=in_color_matrix={matrix}:out_color_matrix=bt601:out_range=pc")
+        filters.append("format=yuvj420p")
         quality = ["-q:v", "2"]
     runner.run(
         [
