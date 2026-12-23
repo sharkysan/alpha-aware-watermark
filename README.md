@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml"><img src="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/version-2.1.0-2257e7" alt="Version 2.1.0">
+  <img src="https://img.shields.io/badge/version-2.2.0-2257e7" alt="Version 2.2.0">
   <img src="https://img.shields.io/badge/python-3.10%20to%203.13-2257e7" alt="Python 3.10 to 3.13">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2257e7" alt="MIT licence"></a>
 </p>
@@ -115,7 +115,6 @@ watermark-remove-ui
 Upload a video, click **Find Logo** or **Find Subtitles**, or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video, and **Before / After** compares it with the source.
 
 - **Check the mask before the long run.** **Check Mask in Whole Video** tracks the mask without removing anything yet. Move through the frames, jump to doubtful places and correct the mask on any frame.
-
 - **Correct the mask by hand.** If SAM 2.1 misses a part or takes too much, click **Edit Mask** and paint or erase. The correction follows the overlay through the whole video, also when it jumps.
 - **Choose when to remove.** With times like `0:05-0:12, 1:30-` the watermark is removed only there. All other frames keep their picture.
 - **Stop and continue.** A stopped run continues with the parts that are missing.
@@ -228,6 +227,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 | [`UI.md`](UI.md) | User interface and settings |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Modules, memory, disk space and tests |
 | [`CHECKPOINTS.md`](CHECKPOINTS.md) | Resuming interrupted runs |
+| [`RELEASE_NOTES_2.2.0.md`](RELEASE_NOTES_2.2.0.md) | Changes in version 2.2.0 |
 | [`RELEASE_NOTES_2.1.0.md`](RELEASE_NOTES_2.1.0.md) | Changes in version 2.1.0 |
 | [`RELEASE_NOTES_2.0.0.md`](RELEASE_NOTES_2.0.0.md) | Changes in version 2.0.0 |
 | [`SECURITY.md`](SECURITY.md) | Reporting security issues |
