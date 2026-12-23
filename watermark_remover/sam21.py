@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from .cancellation import CancelToken
+from .lasting_shape import SAMPLES, complete, find_lasting_shapes
 from .masks import split_by_region
 from .models import Region
 from .overlay_locator import DrawnMask, OverlayLocator, overlay_detail
@@ -84,10 +85,19 @@ class _OverlayTrack:
     """Decide on the final mask of one watermark for every frame of one direction."""
 
     def __init__(
-        self, frame: np.ndarray, key_mask: np.ndarray, own: np.ndarray | None = None
+        self,
+        frame: np.ndarray,
+        key_mask: np.ndarray,
+        own: np.ndarray | None = None,
+        lasting: np.ndarray | None = None,
     ) -> None:
-        """``own`` is SAM 2.1's shape when ``key_mask`` was corrected by hand."""
+        """``own`` is SAM 2.1's shape when ``key_mask`` was corrected by hand.
+
+        ``lasting`` is the shape that stays in place in the whole video, if there is one.
+        """
+        key_mask = complete(key_mask, lasting)
         self.key_mask = key_mask
+        self._lasting = lasting
         self._own = own
         self._minimum_area = int(key_mask.sum()) * MIN_AREA_RATIO
         self._locator = OverlayLocator(frame, key_mask)
@@ -99,6 +109,7 @@ class _OverlayTrack:
 
     def update(self, detail: np.ndarray, tracked: np.ndarray, others: np.ndarray) -> str:
         """Set the mask from the tracker, the overlay's look, or the previous frame."""
+        tracked = complete(tracked, self._lasting)
         lost = int(tracked.sum()) < self._minimum_area
         match = self._locator.locate(detail, others)
         if match is not None and (lost or self._locator.overrules(match, detail, tracked)):
@@ -125,11 +136,20 @@ class Sam21Segmenter:
         self.model = model
         self._predictor: Any = None
 
-    def segment(self, frame: np.ndarray, regions: Sequence[Region]) -> np.ndarray:
-        """Return the uint8 mask SAM 2.1 finds for the boxes on a single frame."""
+    def segment(
+        self,
+        frame: np.ndarray,
+        regions: Sequence[Region],
+        lasting: Sequence[np.ndarray | None] | None = None,
+    ) -> np.ndarray:
+        """Return the uint8 mask SAM 2.1 finds for the boxes on a single frame.
+
+        ``lasting`` completes it with the shapes from ``find_lasting_shapes``.
+        """
         with self._inference(), self._state([frame]) as state:
             masks = self._prompt_boxes(state, 0, regions)
-        return _merge(masks)
+        shapes = lasting or [None] * len(masks)
+        return _merge([complete(*pair) for pair in zip(masks, shapes, strict=True)])
 
     def track(
         self,
@@ -146,13 +166,20 @@ class Sam21Segmenter:
         """Write one mask per frame and report how often tracking needed help.
 
         ``key_mask`` is the exact shape on the keyframe; without it, SAM 2.1 finds the
-        shape inside the boxes. ``own_mask`` is what SAM 2.1 saw there before the correction.
+        shape inside the boxes, completed with the strokes that stay in place in the whole
+        video. ``own_mask`` is what SAM 2.1 saw there before the correction.
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         token = cancel or CancelToken()
         results: dict[str, set[int]] = {"tracked": set(), "relocated": set(), "reused": set()}
         done: set[int] = set()
         overlays: list[_OverlayTrack] = []
+        lasting: list[np.ndarray | None] = [None] * len(regions)
+        if key_mask is None:
+            picks = np.linspace(0, len(frame_paths) - 1, min(SAMPLES, len(frame_paths)))
+            lasting = find_lasting_shapes(
+                (_read_frame(frame_paths[int(pick)]) for pick in picks), regions
+            )
 
         with self._inference():
             for start, end, reverse in plan_windows(keyframe, len(frame_paths), WINDOW_FRAMES):
@@ -162,7 +189,13 @@ class Sam21Segmenter:
                 with self._state(frames) as state:
                     if not overlays:
                         overlays = self._first_overlays(
-                            state, frames[prompt_index], prompt_index, regions, key_mask, own_mask
+                            state,
+                            frames[prompt_index],
+                            prompt_index,
+                            regions,
+                            key_mask,
+                            own_mask,
+                            lasting,
                         )
                     else:
                         if start + prompt_index == keyframe:
@@ -240,6 +273,7 @@ class Sam21Segmenter:
         regions: Sequence[Region],
         key_mask: np.ndarray | None,
         own_mask: np.ndarray | None,
+        lasting: Sequence[np.ndarray | None],
     ) -> list[_OverlayTrack]:
         """Prompt SAM 2.1 on the keyframe with the boxes, or with a mask drawn by hand."""
         if own_mask is None or key_mask is None:
@@ -247,7 +281,10 @@ class Sam21Segmenter:
         else:
             shapes = split_by_region(own_mask, regions)
         if key_mask is None:
-            return [_OverlayTrack(frame, shape) for shape in shapes]
+            return [
+                _OverlayTrack(frame, shape, lasting=stays)
+                for shape, stays in zip(shapes, lasting, strict=True)
+            ]
         overlays = []
         for shape, drawn in zip(shapes, split_by_region(key_mask, regions), strict=True):
             if drawn.any():

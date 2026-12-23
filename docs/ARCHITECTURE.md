@@ -35,6 +35,8 @@ MaskProvider
 
 A mask corrected by hand is the prompt for SAM 2.1 instead of the box. SAM 2.1 returns to its own idea of the shape after a few frames, so `DrawnMask` moves the drawing to the tracked mask in every frame. It takes the place from the tracked mask only, not from the picture: when the camera pans, the best visual match drifts away with the background.
 
+SAM 2.1 often misses letters of thin, translucent text, and differently in every frame. `lasting_shape.py` therefore compares up to 60 frames and looks inside the box for edges that stay in place while the picture moves. Their strokes complete every mask that shows the overlay at that place. This also keeps the masks steady, which detail recovery needs. Nothing is added when the camera stands still, when the overlay jumps, for changing subtitles, or to a mask drawn by hand.
+
 ## Chosen times
 
 `--only` limits the removal to parts of the video. SAM 2.1 then tracks only from the keyframe to the farthest part, and each part is inpainted on its own. Frames outside still show the watermark, so ProPainter must not use them to fill the frames inside. A part always has at least two frames, because ProPainter fails on a single one.
@@ -86,6 +88,7 @@ watermark_remover/
 ├── diffueraser_runner.py  # optional step, runs in DiffuEraser's environment
 ├── disk.py             # disk-space estimation and preflight
 ├── infra.py            # subprocess + ProPainter adapter
+├── lasting_shape.py    # completes masks with strokes that stay in place
 ├── mask_providers.py   # MaskProvider strategies
 ├── masks.py            # mask primitives
 ├── models.py           # typed configuration/value objects

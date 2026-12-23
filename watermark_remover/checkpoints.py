@@ -12,7 +12,7 @@ from typing import Any
 from .chunks import FrameChunk
 from .models import PipelineConfig, QualityMetrics
 
-CHECKPOINT_ALGORITHM_VERSION = 3
+CHECKPOINT_ALGORITHM_VERSION = 4
 _SAMPLE_BYTES = 1024 * 1024
 DEFAULT_FOLDER = ".alpha_wm_checkpoints"
 
