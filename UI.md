@@ -24,7 +24,7 @@ Gradio starts a local web application and prints its local address in the termin
 2. **Processing Mode**: choose one watermark or several regions.
 3. **Keyframe**: pick a frame where the watermark is easy to see, with the slider or the thumbnails.
 4. **Select Watermark Region**: click **Find Logo** or **Find Subtitles** for a suggestion, or drag a box around the watermark. The box can be moved and resized.
-5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again, or correct it by hand (see below). Logos that jump are found again automatically.
+5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the watermark stays in place, letters that SAM 2.1 misses are added from the rest of the video. If the mask misses parts, adjust the box and confirm again, or correct it by hand (see below). Logos that jump are found again automatically.
 6. **Test 2 Seconds First**: check the result on a short part around the keyframe. It is shown in the preview and not saved to the output directory.
 7. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
 

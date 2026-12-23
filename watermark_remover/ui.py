@@ -16,8 +16,9 @@ from .cli import config_to_args
 from .color import MAX_QUALITY
 from .comparison import make_browser_copy, make_comparison
 from .infra import SubprocessCommandRunner
+from .lasting_shape import SAMPLES, find_lasting_shapes
 from .models import PipelineConfig, Region
-from .overlay_finder import find_static_overlays, sample_video
+from .overlay_finder import find_static_overlays, iter_frames, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .presets import preset_values
 from .progress import PipelineProgress, ProgressReporter
@@ -510,7 +511,10 @@ class _Handlers:
         if source == SAM_SOURCE:
             if not sam_available():
                 raise gr.Error('SAM 2.1 is not installed. Run: pip install -e ".[sam]"')
-            mask = self.segmenter(model).segment(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), regions)
+            samples = (picture for _, picture in iter_frames(Path(info.path), SAMPLES))
+            mask = self.segmenter(model).segment(
+                cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), regions, find_lasting_shapes(samples, regions)
+            )
         else:
             mask = np.zeros(frame.shape[:2], np.uint8)
             for region in regions:

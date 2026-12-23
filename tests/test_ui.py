@@ -549,3 +549,28 @@ def test_every_format_in_the_ui_is_valid(control_values, label: str) -> None:
     chosen = next(name for name in FORMATS if name.startswith(label))
     config = build_pipeline_config(**_run_settings({**control_values, "output_format": chosen}))
     assert config.output_format == FORMATS[chosen]
+
+
+def test_preview_gets_the_strokes_that_stay_in_the_video(monkeypatch: pytest.MonkeyPatch) -> None:
+    gr = pytest.importorskip("gradio")
+    from watermark_remover import ui
+
+    logo = Region(334, 10, 136, 46)
+    received = {}
+
+    def segment(frame, regions, lasting):
+        received["lasting"] = lasting
+        return np.zeros(frame.shape[:2], np.uint8)
+
+    handlers = ui._Handlers(gr, None)
+    monkeypatch.setattr(ui, "sam_available", lambda: True)
+    monkeypatch.setattr(handlers, "segmenter", lambda model: SimpleNamespace(segment=segment))
+    monkeypatch.setattr(handlers.mask, "show_mask", lambda preview, opacity: None)
+    clip = Path(__file__).parent / "samples" / "static.mp4"
+    info = ui.read_video_info(clip)
+    handlers.confirm_region(
+        info, 3, {"boxes": [ui._box(logo)]}, ui.SINGLE_MODE, ui.SAM_SOURCE, "tiny", 0.5
+    )
+    (shape,) = received["lasting"]
+    assert shape.shape == (info.height, info.width)
+    assert shape[16:50, 340:464].mean() > 0.2
