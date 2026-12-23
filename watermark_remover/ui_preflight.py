@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .color import probe_color
 from .disk import estimate_disk_space
 from .sam21 import sam_available
 from .video import probe_video
@@ -27,6 +28,7 @@ def build_ui_preflight_report(
     propainter_python: str | Path | None = None,
     save_debug: bool = False,
     use_sam: bool = False,
+    output_format: str = "h264",
 ) -> UiPreflightReport:
     """Return a human-readable readiness report for one prospective UI run."""
     issues: list[str] = []
@@ -55,7 +57,14 @@ def build_ui_preflight_report(
             frame_count=frame_count,
             input_size_bytes=input_path.stat().st_size,
             save_debug=save_debug,
+            deep=output_format == "h265-10bit",
         )
+        color = probe_color(input_path, height)
+        if color.hdr and output_format != "h265-10bit":
+            issues.append(
+                "This is an HDR video. Choose H.265 10-bit in the Settings tab, or its colours "
+                "will look pale."
+            )
         scratch_probe = _nearest_existing_path(Path(tempfile.gettempdir()))
         output_probe = _nearest_existing_path(destination)
         scratch_free = shutil.disk_usage(scratch_probe).free

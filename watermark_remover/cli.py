@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .batch import find_videos, run_batch
+from .color import OUTPUT_FORMATS
 from .models import MASK_SOURCES, RECOVERY_MODES, PipelineConfig, Region
 from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
@@ -115,6 +116,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resize-ratio", type=float, default=1.0)
     parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--roi-padding", type=int, default=32)
+    parser.add_argument(
+        "--format",
+        choices=OUTPUT_FORMATS,
+        default="h264",
+        help="h264 plays everywhere, h265 makes smaller files, and h265-10bit keeps the "
+        "colours of HDR and 10-bit videos.",
+    )
+    parser.add_argument(
+        "--quality",
+        type=int,
+        default=18,
+        metavar="CRF",
+        help="Lower is better and larger; 18 looks like the source.",
+    )
     parser.add_argument("--save-debug", action="store_true")
     parser.add_argument(
         "--resume",
@@ -176,6 +191,8 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         resize_ratio=args.resize_ratio,
         fp16=args.fp16,
         roi_padding=args.roi_padding,
+        output_format=args.format,
+        quality=args.quality,
         save_debug=args.save_debug,
         resume=args.resume,
         checkpoint_dir=args.checkpoint_dir,
@@ -218,6 +235,7 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     args += ["--ref-stride", str(config.ref_stride)]
     args += ["--resize-ratio", str(config.resize_ratio)]
     args += ["--roi-padding", str(config.roi_padding)]
+    args += ["--format", config.output_format, "--quality", str(config.quality)]
     args += [
         flag
         for flag, enabled in (("--fp16", config.fp16), ("--save-debug", config.save_debug))

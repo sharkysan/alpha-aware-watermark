@@ -14,13 +14,14 @@ import numpy as np
 from .batch import BatchItem, find_videos, run_batch
 from .cancellation import CancelToken
 from .cli import config_to_args
+from .color import MAX_QUALITY
 from .models import PipelineConfig, Region
 from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .presets import preset_values
 from .progress import ProgressReporter
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS, Sam21Segmenter, sam_available
-from .settings import load_env_defaults
+from .settings import DIR_ENV_VAR, PYTHON_ENV_VAR, load_env_defaults, save_env_values
 from .time_ranges import TimeRange, frames_in_ranges, parse_time_ranges
 from .ui_desktop import choose_folder, detect_gpu_name, open_path
 from .ui_media import (
@@ -63,6 +64,11 @@ SAM_SOURCE = "SAM 2.1: exact shape, tracked through the video"
 REGION_SOURCE = "Rectangle: the whole box in every frame"
 FULL_RECOVERY = "Inpaint the full mask (recommended)"
 ANALYTIC_RECOVERY = "Alpha recovery first (only for moving or flickering marks)"
+FORMATS = {
+    "H.264: plays everywhere": "h264",
+    "H.265: smaller files": "h265",
+    "H.265 10-bit: keeps HDR colours": "h265-10bit",
+}
 
 
 def _optional_path(value: str | Path | None) -> Path | None:
@@ -114,6 +120,9 @@ def build_pipeline_config(
     frame_range: tuple[int, int] | None = None,
     key_mask: str | Path | None = None,
     time_ranges: Sequence[TimeRange] = (),
+    output_format: str = "h264",
+    quality: float = 18,
+    resume: bool = False,
 ) -> PipelineConfig:
     """Translate UI values into the same PipelineConfig used by the CLI."""
     input_path = Path(input_video).expanduser()
@@ -157,7 +166,10 @@ def build_pipeline_config(
         resize_ratio=float(resize_ratio),
         fp16=fp16,
         roi_padding=int(roi_padding),
+        output_format=output_format,
+        quality=int(quality),
         save_debug=save_debug,
+        resume=resume,
     )
     config.validate()
     return config
@@ -528,6 +540,7 @@ class _Handlers:
             propainter_python=values["propainter_python"],
             save_debug=values["save_debug"],
             use_sam=values["mask_source"] == SAM_SOURCE and not values["mask_dir"],
+            output_format=FORMATS[values["output_format"]],
         )
         verdict = "All Good" if report.ready else "Needs Attention"
         marker = "preflight-ok" if report.ready else "preflight-bad"
@@ -566,6 +579,7 @@ class _Handlers:
                 raise gr.Error("The keyframe is outside the chosen times. Move it to one of them.")
             settings["frame_range"] = (first, last)
             settings["output_dir"] = Path(tempfile.mkdtemp(prefix="alpha_wm_test_"))
+            settings["resume"] = False
         use_sam = settings["mask_source"] == "sam"
         segmenter = self.segmenter(settings["sam_model"]) if use_sam else None
         if not use_sam and self._segmenter is not None:
@@ -577,9 +591,13 @@ class _Handlers:
             )
 
         for snapshot in session.run(job):
-            yield self._run_outputs(snapshot, render_log(session.log), test)
+            yield self._run_outputs(
+                snapshot, render_log(session.log), test, resumable=bool(settings["resume"])
+            )
 
-    def _run_outputs(self, snapshot: RunSnapshot, log: str, test: bool) -> tuple[Any, ...]:
+    def _run_outputs(
+        self, snapshot: RunSnapshot, log: str, test: bool, *, resumable: bool = False
+    ) -> tuple[Any, ...]:
         gr = self.gr
         running = snapshot.state == "running"
         progress = render_progress(snapshot.fraction, snapshot.message, snapshot.elapsed, running)
@@ -596,6 +614,8 @@ class _Handlers:
             }
             # Tool output can be long; the full text is in the log.
             detail = snapshot.message.strip().splitlines()[0][:220]
+            if snapshot.state == "stopped" and resumable:
+                detail = "Start Processing continues where it stopped, with the same settings."
             status = render_run_status(snapshot.state, titles[snapshot.state], detail)
             return (progress, log, status, *buttons, *[gr.skip()] * 7)
 
@@ -706,6 +726,22 @@ class _Handlers:
         session.log.clear()
         return render_log(session.log)
 
+    def save_paths(self, directory: str, python: str) -> None:
+        """Remember the ProPainter paths for the next start."""
+        gr = self.gr
+        folder, program = _optional_path(directory), _optional_path(python)
+        if folder is None or not (folder / "inference_propainter.py").is_file():
+            raise gr.Error("This is not a ProPainter directory: inference_propainter.py is missing.")
+        if program is not None and not program.is_file():
+            raise gr.Error("The Python executable does not exist.")
+        try:
+            file = save_env_values(
+                {DIR_ENV_VAR: str(folder), PYTHON_ENV_VAR: str(program or "")}
+            )
+        except (OSError, ValueError) as exc:
+            raise gr.Error(f"The paths could not be saved. {exc}") from exc
+        gr.Info(f"Saved in {file}. The paths are filled in at the next start.")
+
     # Desktop actions
 
     def browse(self, current: str) -> Any:
@@ -799,6 +835,8 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "fp16",
         "roi_padding",
         "save_debug",
+        "quality",
+        "resume",
     )
     use_sam = values["mask_source"] == SAM_SOURCE and not values["mask_dir"]
     return {
@@ -810,6 +848,7 @@ def _run_settings(values: dict[str, Any]) -> dict[str, Any]:
         "time_ranges": parse_time_ranges(values["time_ranges"] or ""),
         "mask_source": "sam" if use_sam else "region",
         "recovery": "analytic" if values["recovery"] == ANALYTIC_RECOVERY else "inpaint",
+        "output_format": FORMATS[values["output_format"]],
     }
 
 
@@ -1037,6 +1076,7 @@ def _build_settings_tab(gr: Any, ui: dict[str, Any]) -> None:
                     placeholder="Leave blank to use the Python that runs this UI",
                     info="Python of the environment where ProPainter's dependencies are installed.",
                 )
+                ui["save_paths"] = gr.Button("Save Paths", elem_classes=["field-action"])
             with gr.Column(elem_classes=["card", "fields"]):
                 gr.Markdown("### Watermark detection")
                 ui["mask_source"] = gr.Radio(
@@ -1113,6 +1153,24 @@ def _build_settings_tab(gr: Any, ui: dict[str, Any]) -> None:
                     info="Raise this when a thin outline of the watermark remains.",
                 )
                 ui["fp16"] = gr.Checkbox(label="Half precision (less GPU memory)", value=True)
+            with gr.Column(elem_classes=["card", "fields"]):
+                gr.Markdown("### Finished video")
+                ui["output_format"] = gr.Radio(
+                    list(FORMATS), value=next(iter(FORMATS)), label="Format"
+                )
+                ui["quality"] = gr.Slider(
+                    10,
+                    MAX_QUALITY - 10,
+                    value=18,
+                    step=1,
+                    label="Compression",
+                    info="Lower is better and larger. 18 looks like the source.",
+                )
+                ui["resume"] = gr.Checkbox(
+                    label="Continue stopped runs",
+                    value=True,
+                    info="Keeps finished parts in the output directory until the run is complete.",
+                )
             with gr.Column(elem_classes=["card", "fields"]):
                 gr.Markdown("### Scenes and debugging")
                 ui["scene_threshold"] = gr.Slider(
@@ -1257,6 +1315,9 @@ CONTROL_NAMES = (
     "chunk_size",
     "temporal_radius",
     "save_debug",
+    "output_format",
+    "quality",
+    "resume",
 )
 ANALYTIC_CONTROLS = ("alpha_inpaint_threshold", "analytic_confidence_min", "motion_compensation")
 
@@ -1431,6 +1492,9 @@ def _connect_events(gr: Any, handlers: _Handlers, ui: dict[str, Any]) -> None:
     ui["advanced"].expand(command_line, controls, ui["command"])
 
     ui["browse"].click(handlers.browse, ui["output_dir"], ui["output_dir"])
+    ui["save_paths"].click(
+        handlers.save_paths, [ui["propainter_dir"], ui["propainter_python"]], None
+    )
     ui["open_output"].click(handlers.open_output, ui["output_dir"], None)
     ui["play"].click(handlers.play, ui["last_output"], None)
     ui["open_result"].click(handlers.open_result_folder, ui["last_output"], None)

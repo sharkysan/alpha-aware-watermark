@@ -4,6 +4,7 @@ from pathlib import Path
 
 import cv2
 
+from .color import ColorInfo, OutputSettings
 from .ports import CommandRunner
 
 
@@ -26,29 +27,43 @@ def extract_frames(
     output_dir: Path,
     runner: CommandRunner,
     frame_range: tuple[int, int] | None = None,
+    *,
+    color: ColorInfo | None = None,
+    deep: bool = False,
+    suffix: str = ".png",
 ) -> list[Path]:
-    """Write the video, or only the frames from start up to but not including end."""
+    """Write the video, or only the frames from start up to but not including end.
+
+    ``deep`` keeps 16 bits per channel, for sources with more than 8.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
-    trim: list[str] = []
+    filters: list[str] = []
+    limit: list[str] = []
     if frame_range is not None:
         start, end = frame_range
-        trim = [
-            "-vf",
-            f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS",
-            "-frames:v",
-            str(end - start),
-        ]
+        filters.append(f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS")
+        limit = ["-frames:v", str(end - start)]
+    # FFmpeg reads untagged video as BT.601, but players show HD video as BT.709.
+    filters.append(f"scale=in_color_matrix={(color or ColorInfo()).scale_matrix}")
+    if suffix == ".png":
+        filters.append(f"format={'rgb48be' if deep else 'rgb24'}")
+        quality: list[str] = []
+    else:
+        quality = ["-q:v", "2"]
     runner.run(
         [
             "ffmpeg",
             "-y",
             "-i",
             str(input_path),
-            *trim,
-            str(output_dir / "%06d.png"),
+            "-vf",
+            ",".join(filters),
+            *limit,
+            *quality,
+            str(output_dir / f"%06d{suffix}"),
         ]
     )
-    frames = sorted(output_dir.glob("*.png"))
+    frames = sorted(output_dir.glob(f"*{suffix}"))
     if not frames:
         raise RuntimeError("FFmpeg extracted no frames.")
     return frames
@@ -62,8 +77,9 @@ def encode_frames(
     *,
     pattern: str = "%06d.png",
     start_number: int = 0,
+    settings: OutputSettings | None = None,
 ) -> Path:
-    """Encode an image sequence into an H.264 video at the source frame rate."""
+    """Encode an image sequence into a video at the source frame rate."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     runner.run(
         [
@@ -75,20 +91,7 @@ def encode_frames(
             str(start_number),
             "-i",
             str(frames_dir / pattern),
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-preset",
-            "medium",
-            "-vf",
-            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
+            *(settings or OutputSettings()).encoder_args(),
             str(output_path),
         ]
     )

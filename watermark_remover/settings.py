@@ -57,3 +57,26 @@ def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         return value[1:-1]
     return value
+
+
+def save_env_values(values: dict[str, str], env_path: Path | None = None) -> Path:
+    """Store settings in the .env file and keep every other line of it."""
+    path = DEFAULT_ENV_FILE if env_path is None else env_path
+    for value in values.values():
+        if len(value.splitlines()) > 1:
+            raise ValueError("A path cannot contain a line break")
+    lines = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
+    pending = dict(values)
+    result: list[str] = []
+    for line in lines:
+        name = line.strip().removeprefix("export ").partition("=")[0].strip()
+        if "=" not in line or name not in values:
+            result.append(line)
+        elif name in pending:
+            result.append(f"{name}={pending.pop(name)}")
+    result += [f"{name}={value}" for name, value in pending.items()]
+    # Replace the file in one step, so a crash cannot leave half of it.
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text("\n".join(result) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return path

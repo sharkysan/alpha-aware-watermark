@@ -1,6 +1,7 @@
 """Whole-pipeline tests with real FFmpeg and simulated ProPainter and SAM 2.1."""
 
 import csv
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -171,6 +172,46 @@ def test_resume_skips_sam_tracking_that_already_finished(config: PipelineConfig)
     assert len(_read_video(config.output_path)) == FRAMES
 
 
+def test_resume_skips_finished_inpainting_parts(config: PipelineConfig) -> None:
+    """Two chosen times give two parts; the run stops during the second one."""
+
+    class StopsAtSecondPart(SimulatedProPainter):
+        def run(self, args, cwd=None, on_line=None):
+            if args[0] != "ffmpeg" and self.inpaint_count == 1:
+                raise RuntimeError("power cut")
+            super().run(args, cwd, on_line)
+
+    resumable = _replace(config, time_ranges=((0, 0.16), (0.32, 9)), resume=True)
+    with pytest.raises(RuntimeError, match="power cut"):
+        WatermarkRemovalPipeline(resumable, runner=StopsAtSecondPart()).run()
+    # The same file uploaded again has a new date.
+    os.utime(config.input_path, (1, 1))
+
+    updates = []
+    runner = SimulatedProPainter()
+    WatermarkRemovalPipeline(resumable, runner=runner, progress_reporter=updates.append).run()
+    assert runner.inpaint_count == 1
+    assert any("Reusing the finished part" in update.message for update in updates)
+    assert _removed(config) == [index < 4 or index >= 8 for index in range(FRAMES)]
+    assert not any((config.output_path.parent / ".alpha_wm_checkpoints").iterdir())
+
+
+def test_other_inpainting_settings_do_not_reuse_parts(config: PipelineConfig) -> None:
+    class StopsAtEncoding(SimulatedProPainter):
+        def run(self, args, cwd=None, on_line=None):
+            if "libx264" in args:
+                raise RuntimeError("disk full")
+            super().run(args, cwd, on_line)
+
+    resumable = _replace(config, resume=True)
+    with pytest.raises(RuntimeError, match="disk full"):
+        WatermarkRemovalPipeline(resumable, runner=StopsAtEncoding()).run()
+    runner = SimulatedProPainter()
+    changed = _replace(resumable, neighbor_length=4)
+    WatermarkRemovalPipeline(changed, runner=runner).run()
+    assert runner.inpaint_count == 1
+
+
 def test_only_the_chosen_part_is_processed(config: PipelineConfig) -> None:
     sam = SimulatedSam()
     part = _replace(config, mask_source="sam", frame_range=(3, 9), keyframe=5)
@@ -280,3 +321,61 @@ def test_key_mask_must_exist_and_excludes_own_masks(config: PipelineConfig, tmp_
     mask = _write_mask(tmp_path / "key.png", LOGO)
     with pytest.raises(ValueError, match="together"):
         _replace(config, key_mask=mask, mask_dir=tmp_path).validate()
+
+
+def _stream(path: Path, entries: str) -> list[str]:
+    command = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "csv=p=0"]
+    result = subprocess.run(
+        [*command, "-show_entries", f"stream={entries}", str(path)],
+        check=True, capture_output=True, text=True,
+    )
+    return result.stdout.strip().split(",")
+
+
+@pytest.mark.parametrize(
+    ("output_format", "expected"),
+    [("h264", ["h264", "yuv420p"]), ("h265", ["hevc", "yuv420p"])],
+)
+def test_result_has_the_chosen_format(config: PipelineConfig, output_format, expected) -> None:
+    WatermarkRemovalPipeline(
+        _replace(config, output_format=output_format, quality=24), runner=SimulatedProPainter()
+    ).run()
+    assert _stream(config.output_path, "codec_name,pix_fmt") == expected
+    assert _removed(config) == [True] * FRAMES
+
+
+def test_hdr_video_keeps_its_depth_and_colours(config: PipelineConfig, tmp_path: Path) -> None:
+    source = tmp_path / "hdr.mp4"
+    tags = "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "gradients=s=320x240:d=0.4:r=25"]
+        + ["-vf", f"format=gbrp10le,scale=out_color_matrix=bt2020nc,format=yuv420p10le,{tags}"]
+        + ["-c:v", "libx265", "-x265-params", "log-level=error:crf=4", str(source)],
+        check=True,
+    )
+    hdr = _replace(config, input_path=source, output_format="h265-10bit", quality=8)
+    WatermarkRemovalPipeline(hdr, runner=SimulatedProPainter()).run()
+
+    entries = "pix_fmt,color_space,color_transfer,color_primaries"
+    assert _stream(config.output_path, entries) == _stream(source, entries)
+
+    def luma(path: Path) -> np.ndarray:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "gray10le", "-"],
+            check=True, capture_output=True,
+        ).stdout
+        return np.frombuffer(raw, np.uint16).reshape(-1, SIZE[1], SIZE[0]).astype(int)
+
+    before, after = luma(source), luma(config.output_path)
+    # More levels than eight bits can hold, and the same picture away from the logo.
+    assert len(np.unique(after[:, 120:])) > 256
+    assert np.abs(before[:, 120:] - after[:, 120:]).mean() < 3
+    logo = after[:, LOGO.y + 4 : LOGO.y + 20, LOGO.x + 4 : LOGO.x + 56]
+    assert float(logo.std()) < 4
+
+
+def test_ten_bits_need_the_inpaint_method(config: PipelineConfig) -> None:
+    with pytest.raises(ValueError, match="10-bit"):
+        _replace(config, output_format="h265-10bit", recovery="analytic").validate()
+    with pytest.raises(ValueError, match="output_format"):
+        _replace(config, output_format="avi").validate()

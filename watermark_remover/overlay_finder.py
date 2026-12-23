@@ -24,11 +24,16 @@ MAX_RESULTS = 3
 
 def sample_video(path: Path, count: int = SAMPLES) -> list[np.ndarray]:
     """Read frames spread over the whole video."""
+    return [frame for _, frame in sample_frames(path, count)]
+
+
+def sample_frames(path: Path, count: int) -> list[tuple[int, np.ndarray]]:
+    """Read frames spread over the whole video, together with their numbers."""
     capture = cv2.VideoCapture(str(path))
     try:
         total = max(1, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
         wanted = {int(i) for i in np.linspace(0, total - 1, min(count, total))}
-        frames: list[np.ndarray] = []
+        frames: list[tuple[int, np.ndarray]] = []
         if total <= 40 * count:
             # Reading on is faster than seeking when the samples lie close together.
             for index in range(total):
@@ -37,13 +42,13 @@ def sample_video(path: Path, count: int = SAMPLES) -> list[np.ndarray]:
                 if index in wanted:
                     ok, frame = capture.retrieve()
                     if ok and frame is not None:
-                        frames.append(frame)
+                        frames.append((index, frame))
             return frames
         for index in sorted(wanted):
             capture.set(cv2.CAP_PROP_POS_FRAMES, index)
             ok, frame = capture.read()
             if ok and frame is not None:
-                frames.append(frame)
+                frames.append((index, frame))
         return frames
     finally:
         capture.release()

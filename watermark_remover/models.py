@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .color import MAX_QUALITY, OUTPUT_FORMATS
 from .time_ranges import TimeRange, validate_time_ranges
 
 
@@ -73,6 +74,9 @@ class PipelineConfig:
     resize_ratio: float = 1.0
     fp16: bool = False
     roi_padding: int = 32
+    output_format: str = "h264"
+    # The encoder's CRF: lower is better and larger.
+    quality: int = 18
     save_debug: bool = False
     resume: bool = False
     checkpoint_dir: Path | None = None
@@ -128,5 +132,11 @@ class PipelineConfig:
             raise ValueError("resize_ratio must be > 0")
         if self.roi_padding < 0:
             raise ValueError("roi_padding must be >= 0")
+        if self.output_format not in OUTPUT_FORMATS:
+            raise ValueError(f"output_format must be one of: {', '.join(OUTPUT_FORMATS)}")
+        if self.output_format == "h265-10bit" and self.recovery == "analytic":
+            raise ValueError("10-bit output works only with the recovery method inpaint")
+        if not 0 <= self.quality <= MAX_QUALITY:
+            raise ValueError(f"quality must be in [0, {MAX_QUALITY}]")
         if self.checkpoint_dir is not None and not self.resume:
             raise ValueError("checkpoint_dir requires resume=True")

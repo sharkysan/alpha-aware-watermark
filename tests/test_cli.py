@@ -51,6 +51,8 @@ def test_command_shown_in_the_ui_reproduces_the_run(recovery: str) -> None:
         resize_ratio=0.75,
         fp16=True,
         roi_padding=40,
+        output_format="h265",
+        quality=22,
         save_debug=True,
     )
     assert config_from_args(build_parser().parse_args(config_to_args(config))) == config

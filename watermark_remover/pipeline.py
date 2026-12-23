@@ -3,8 +3,9 @@ from __future__ import annotations
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -20,6 +21,7 @@ from .alpha_recovery import fit_overlay, resting_places, sample_frames
 from .cancellation import CancelToken
 from .checkpoints import CheckpointStore
 from .chunks import FrameChunk, iter_scene_chunks, plan_inpaint_segments
+from .color import OutputSettings, probe_color
 from .disk import ensure_pipeline_disk_space, estimate_disk_space
 from .infra import ProPainterAdapter, SubprocessCommandRunner, require_executable
 from .mask_providers import (
@@ -108,6 +110,11 @@ class WatermarkRemovalPipeline:
             store.prepare()
             self._report(0.03, "checkpoint", "Prepared resumable chunk checkpoints")
 
+        output = OutputSettings(
+            self.config.output_format,
+            self.config.quality,
+            probe_color(self.config.input_path, height),
+        )
         with tempfile.TemporaryDirectory(prefix="alpha_wm_") as temp:
             work = self._workspace(Path(temp), store)
             self._report(0.04, "extracting", "Extracting source frames")
@@ -116,6 +123,8 @@ class WatermarkRemovalPipeline:
                 work.temp / "frames",
                 self.runner,
                 self.config.frame_range,
+                color=output.color,
+                deep=output.deep,
             )
             self._report(0.10, "scenes", "Detecting scenes")
             scenes = detect_scenes(
@@ -142,7 +151,9 @@ class WatermarkRemovalPipeline:
             # Frames outside the parts still show the watermark. They must not be used to
             # fill the frames inside, so every part is inpainted on its own.
             pieces = [clip_scenes(scenes, part) for part in parts]
-            generated = self._inpaint_and_encode(pieces, width, height, fps, work, inpainter)
+            generated = self._inpaint_and_encode(
+                pieces, width, height, fps, work, inpainter, output, store
+            )
 
             self._report(0.96, "muxing", "Restoring original audio and writing output video")
             mux_original_audio(
@@ -298,20 +309,24 @@ class WatermarkRemovalPipeline:
         fps: float,
         work: _Workspace,
         inpainter: ProPainterAdapter,
+        output: OutputSettings,
+        store: CheckpointStore | None,
     ) -> Path:
         frames = sorted(work.analytic.glob("*.png"))
         masks = [work.residual / frame.name for frame in frames]
-        patches = self._inpaint(frames, masks, pieces, width, height, work, inpainter)
+        patches = self._inpaint(frames, masks, pieces, width, height, work, inpainter, store)
         encoded = work.temp / "encoded.mp4"
         if not patches:
             self._report(0.92, "encoding", "Nothing to inpaint; encoding frames")
-            return encode_frames(work.analytic, encoded, fps, self.runner, pattern="%05d.png")
+            return encode_frames(
+                work.analytic, encoded, fps, self.runner, pattern="%05d.png", settings=output
+            )
 
         self._report(0.88, "compositing", "Blending inpainted areas into full frames")
         composite_dir = work.temp / "composited"
         composite_patches(frames, masks, patches, composite_dir)
         self._report(0.92, "encoding", "Encoding output video")
-        return encode_frames(composite_dir, encoded, fps, self.runner)
+        return encode_frames(composite_dir, encoded, fps, self.runner, settings=output)
 
     def _inpaint(
         self,
@@ -322,6 +337,7 @@ class WatermarkRemovalPipeline:
         height: int,
         work: _Workspace,
         inpainter: ProPainterAdapter,
+        store: CheckpointStore | None,
     ) -> list[InpaintedPatch]:
         """Run ProPainter once per watermark area and bounded segment."""
         min_side = min_roi_side(self.config.resize_ratio)
@@ -346,11 +362,22 @@ class WatermarkRemovalPipeline:
             )
             for area, roi in enumerate(rois):
                 name = f"segment_{number:04d}_{area:02d}"
+                done = (number + area / len(rois)) / len(segments)
+                identity = self._patch_identity(segment, roi)
+                saved = store.load_patch(name, identity) if store is not None else None
+                if saved is not None:
+                    self._report(
+                        0.50 + 0.38 * done,
+                        "resuming",
+                        f"Reusing the finished part {number + 1}/{len(segments)}, "
+                        f"area {area + 1}/{len(rois)}",
+                    )
+                    patches.append(InpaintedPatch(segment.process_start, roi, saved))
+                    continue
                 frames_dir = work.temp / "roi" / name
                 masks_dir = work.temp / "roi_masks" / name
                 if not crop_sequence(segment_frames, segment_masks, roi, frames_dir, masks_dir):
                     continue
-                done = (number + area / len(rois)) / len(segments)
                 share = 1.0 / (len(rois) * len(segments))
                 message = (
                     f"Inpainting with ProPainter: part {number + 1}/{len(segments)}, "
@@ -366,8 +393,23 @@ class WatermarkRemovalPipeline:
                     self._recover_detail(frames_dir, masks_dir, result, done + share)
                 skip = segment.process_start - segment.load_start
                 kept = result[skip : skip + segment.process_length]
+                if store is not None:
+                    kept = store.save_patch(name, identity, kept)
                 patches.append(InpaintedPatch(segment.process_start, roi, kept))
         return patches
+
+    def _patch_identity(self, segment: FrameChunk, roi: Region) -> dict[str, Any]:
+        """Describe an inpainted part; it is reused only when all of this is the same."""
+        config = self.config
+        return {
+            "segment": asdict(segment),
+            "roi": asdict(roi),
+            "neighbor_length": config.neighbor_length,
+            "ref_stride": config.ref_stride,
+            "resize_ratio": config.resize_ratio,
+            "fp16": config.fp16,
+            "detail_recovery": config.detail_recovery,
+        }
 
     def _recover_detail(
         self,
@@ -458,6 +500,7 @@ class WatermarkRemovalPipeline:
             frame_count=frame_count,
             input_size_bytes=self.config.input_path.stat().st_size,
             save_debug=self.config.save_debug,
+            deep=self.config.output_format == "h265-10bit",
         )
         ensure_pipeline_disk_space(
             Path(tempfile.gettempdir()),
