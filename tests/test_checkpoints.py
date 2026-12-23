@@ -43,6 +43,17 @@ def test_fingerprint_changes_with_processing_settings(tmp_path: Path) -> None:
     assert build_checkpoint_fingerprint(base) != build_checkpoint_fingerprint(changed)
 
 
+def test_fingerprint_changes_with_the_drawing_and_the_times(tmp_path: Path) -> None:
+    drawing = tmp_path / "key.png"
+    drawing.write_bytes(b"first")
+    seen = {build_checkpoint_fingerprint(_config(tmp_path))}
+    seen.add(build_checkpoint_fingerprint(_config(tmp_path, key_mask=drawing)))
+    drawing.write_bytes(b"other")
+    seen.add(build_checkpoint_fingerprint(_config(tmp_path, key_mask=drawing)))
+    seen.add(build_checkpoint_fingerprint(_config(tmp_path, time_ranges=((5.0, float("inf")),))))
+    assert len(seen) == 4
+
+
 def test_prepare_discards_incompatible_checkpoint_state(tmp_path: Path) -> None:
     original = CheckpointStore(_config(tmp_path))
     original.prepare()

@@ -214,6 +214,22 @@ body, gradio-app { background: #edf1f7 !important; }
 #opacity .head label span { margin: 0; padding: 0; font-size: 14px; color: var(--ink); background: transparent; }
 #opacity .head input[type=number] { width: 60px; }
 
+/* Gradio paints the editor's canvas white, so it is a sheet of paper and not a monitor. */
+#mask-editor { padding: 0; border: 1px solid var(--field-line) !important; border-radius: 10px !important; overflow: hidden !important; background: #fff !important; }
+#mask-editor :is(.wrap, .image-container, .upload-container, canvas) { border-radius: 0; }
+/* One layer and one colour: neither needs a control, and an empty canvas has no picture. */
+#mask-editor .toolbar-wrap-wrap, #mask-editor button:is([aria-label="Color"], [aria-label="Clear canvas"]) { display: none; }
+#mask-editor .toolbar-wrap button { width: 34px; height: 30px; }
+#mask-editor .toolbar-wrap button svg { width: 18px; height: 18px; }
+#mask-editor .top-panel { gap: var(--s1); padding: var(--s1); }
+#mask-editor .top-panel button { width: 26px; height: 26px; }
+#mask-actions { gap: var(--s3); }
+#mask-actions > button { min-width: 0 !important; padding-inline: var(--s2); white-space: nowrap; }
+
+/* The field stands on its own, so it gets the space of a form field. */
+#time-ranges { padding: 0; }
+#time-ranges label > span { font-size: 14px; font-weight: 600; color: var(--ink); }
+
 /* 7. Progress and 8. log */
 .progress-panel { display: grid; gap: var(--s2); font-size: 14px; }
 .progress-row { display: flex; justify-content: space-between; gap: var(--s1) 14px; flex-wrap: wrap; }
@@ -304,6 +320,11 @@ body, gradio-app { background: #edf1f7 !important; }
     #tabs > .tab-wrapper button[role=tab]:first-of-type { margin-left: calc(-1 * var(--s3)); }
     #columns { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
     #columns > .column { display: contents; }
+    #keyframe .head { height: auto; min-height: 34px; }
+    /* Buttons move below a heading instead of covering it. */
+    #columns .card-head { flex-wrap: wrap !important; }
+    #columns .card-head > .block:first-child { min-width: max-content !important; }
+    #columns .card-head h3 { white-space: nowrap; }
     #col-output > :first-child { grid-row: auto; }
     /* The box is drawn after step 4 in this order, so keep Start visible on the way. */
     #execution { top: var(--s2); bottom: var(--s2); padding: var(--s2) !important; box-shadow: 0 8px 22px -6px rgb(16 24 40 / 30%); }

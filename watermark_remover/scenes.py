@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +24,15 @@ class Scene:
     @property
     def length(self) -> int:
         return self.end - self.start
+
+
+def clip_scenes(scenes: Sequence[Scene], part: Scene) -> list[Scene]:
+    """Return the pieces of the scenes that lie inside one part of the video."""
+    return [
+        Scene(max(scene.start, part.start), min(scene.end, part.end))
+        for scene in scenes
+        if scene.start < part.end and part.start < scene.end
+    ]
 
 
 def _hsv_histogram(frame: np.ndarray) -> np.ndarray:

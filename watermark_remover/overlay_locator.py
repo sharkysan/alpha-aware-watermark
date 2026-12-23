@@ -16,6 +16,10 @@ AREA_TOLERANCE = 0.25
 MIN_TEMPLATE_SIDE = 8
 # A tracked mask is overruled only when its own place looks much less like the overlay.
 CLEARLY_WORSE = 0.6
+# Share of the smaller mask that must be covered for two masks to show the same overlay.
+SAME_SHAPE = 0.6
+# A drawing stays where it is unless another place covers clearly more.
+STAY = 0.95
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,71 @@ class OverlayLocator:
     def _patch(self, detail: np.ndarray, top: int, left: int) -> np.ndarray:
         height, width = self._mask.shape
         return detail[top : top + height, left : left + width].astype(np.float64)
+
+
+class DrawnMask:
+    """Keep a mask drawn by hand on an overlay that moves but does not change its shape.
+
+    Only the tracked mask decides about the place. The picture is no safe guide for that:
+    when the camera pans, the best match drifts away with the background.
+    """
+
+    def __init__(self, mask: np.ndarray, own: np.ndarray) -> None:
+        """``own`` is the shape the tracker saw before the user corrected it."""
+        self._frame = mask.shape
+        left, top, width, height = cv2.boundingRect((mask | own).astype(np.uint8))
+        window = (slice(top, top + height), slice(left, left + width))
+        self._drawing, own = mask[window].copy(), own[window]
+        self._erased = own & ~self._drawing
+        # The tracker may follow the correction, forget it, or do so in part.
+        shapes = (self._drawing, own, self._drawing & own, self._drawing | own)
+        self._shapes: list[np.ndarray] = [
+            shape.astype(np.float32) for shape in shapes if shape.any()
+        ]
+        self._place = (top, left)
+
+    @property
+    def mask(self) -> np.ndarray:
+        """The drawing at its current place."""
+        return self._placed(self._drawing)
+
+    def complete(self, tracked: np.ndarray) -> np.ndarray:
+        """Return the drawing with what the tracker adds, except for erased places."""
+        erased = cv2.dilate(self._placed(self._erased).astype(np.uint8), np.ones((7, 7), np.uint8))
+        return self.mask | (tracked & (erased == 0))
+
+    def follow(self, tracked: np.ndarray) -> bool:
+        """Move to the tracked mask; return False when that shows something else."""
+        height, width = self._drawing.shape
+        x, y, tracked_width, tracked_height = cv2.boundingRect(tracked.astype(np.uint8))
+        top, left = max(0, y - height), max(0, x - width)
+        area = tracked[top : y + tracked_height + height, left : x + tracked_width + width]
+        total = float(area.sum())
+
+        likeness, best, place = 0.0, 0.0, self._place
+        for shape in self._shapes:
+            covered = cv2.matchTemplate(area.astype(np.float32), shape, cv2.TM_CCORR)
+            _, most, _, (column, row) = cv2.minMaxLoc(covered)
+            size = float(shape.sum())
+            if most / (total + size - most) <= likeness:
+                continue
+            likeness, best = most / (total + size - most), most / min(total, size)
+            place = (top + row, left + column)
+            row, column = self._place[0] - top, self._place[1] - left
+            inside = 0 <= row < covered.shape[0] and 0 <= column < covered.shape[1]
+            if inside and covered[row, column] >= STAY * most:
+                place = self._place
+        if best < SAME_SHAPE:
+            return False
+        self._place = place
+        return True
+
+    def _placed(self, part: np.ndarray) -> np.ndarray:
+        frame: np.ndarray = np.zeros(self._frame, dtype=bool)
+        top, left = self._place
+        height, width = part.shape
+        frame[top : top + height, left : left + width] = part
+        return frame
 
 
 def overlay_detail(frame: np.ndarray) -> np.ndarray:

@@ -1,5 +1,6 @@
 import inspect
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,13 @@ from watermark_remover.ui import (
     regions_from_annotation,
     update_region_selection,
 )
-from watermark_remover.ui_media import VideoInfo
+from watermark_remover.ui_media import (
+    MaskPreview,
+    VideoInfo,
+    corrected_mask,
+    editor_value,
+    painting_area,
+)
 
 
 def test_build_pipeline_config_uses_input_directory_by_default(tmp_path: Path):
@@ -383,3 +390,70 @@ def test_short_test_surrounds_the_keyframe(keyframe, frames, expected) -> None:
 
     info = VideoInfo("clip.mp4", 640, 360, 25.0, frames, 1)
     assert range_around_keyframe(info, keyframe) == expected
+
+
+@pytest.fixture
+def preview() -> MaskPreview:
+    mask = np.zeros((360, 640), np.uint8)
+    mask[25:50, 12:38] = 255
+    frame = np.zeros((360, 640, 3), np.uint8)
+    return MaskPreview(frame, mask, 12, (Region(10, 20, 30, 40),))
+
+
+def test_editor_shows_the_surroundings_and_returns_the_same_mask(preview: MaskPreview) -> None:
+    shown = editor_value(preview)
+    area = painting_area(preview)
+    assert area.x == 0 and area.width < 640 / 4
+    assert shown["background"].shape[1] == shown["layers"][0].shape[1] == 960
+    assert (corrected_mask(preview, shown) == preview.mask).all()
+
+
+def test_painting_and_erasing_change_only_the_shown_area(preview: MaskPreview) -> None:
+    preview.mask[300:310, 600:610] = 255
+    far = replace(preview, regions=())
+    layer = editor_value(far)["layers"][0]
+    layer[...] = 0
+    assert not corrected_mask(far, {"layers": [layer]}).any()
+
+    preview.mask[300:310, 600:610] = 0
+    layer = editor_value(preview)["layers"][0]
+    scale = layer.shape[1] / painting_area(preview).width
+    layer[: round(10 * scale), : round(20 * scale)] = (47, 139, 255, 153)
+    mask = corrected_mask(preview, {"layers": [layer]})
+    assert mask[:10, :20].all() and mask[30, 20] == 255
+    assert not mask[:, 200:].any()
+
+
+def test_corrected_mask_is_used_until_the_box_or_keyframe_changes(control_values, preview) -> None:
+    from watermark_remover.ui import _missing_input, _run_settings
+
+    control_values.update(keyframe=12, mask_preview=preview)
+    assert _run_settings(control_values)["key_mask"] is None
+    control_values["mask_preview"] = replace(preview, file="key.png")
+    assert _run_settings(control_values)["key_mask"] == "key.png"
+    assert _missing_input(control_values) is None
+    assert "Confirm the region again" in _missing_input({**control_values, "keyframe": 13})
+    assert "Confirm the region again" in _missing_input(
+        {**control_values, "annotation": {"boxes": control_values["annotation"]["boxes"][1:]}}
+    )
+    own_masks = {**control_values, "mask_dir": "masks", "keyframe": 13}
+    assert _run_settings(own_masks)["key_mask"] is None
+    assert _missing_input(own_masks) is None
+
+
+@pytest.mark.parametrize(
+    ("times", "message"),
+    [("", None), ("0:01-0:02, 3-", None), ("later", "Write it like"), ("0:09-0:12", "inside")],
+)
+def test_times_are_checked_before_a_run(control_values, times, message) -> None:
+    from watermark_remover.ui import _missing_input
+
+    result = _missing_input({**control_values, "time_ranges": times})
+    assert result is None if message is None else message in result
+
+
+def test_mask_state_can_be_hashed_by_gradio(preview: MaskPreview) -> None:
+    pytest.importorskip("gradio")
+    from gradio.utils import deep_hash
+
+    assert deep_hash(preview) != deep_hash(replace(preview, file="key.png"))

@@ -43,6 +43,8 @@ def test_command_shown_in_the_ui_reproduces_the_run(recovery: str) -> None:
         mask_source="sam",
         sam_model="small",
         keyframe=12,
+        key_mask=Path("my mask.png"),
+        time_ranges=((5.0, 12.5), (90.0, float("inf"))),
         recovery=recovery,
         detail_recovery=recovery == "analytic",
         motion_compensation=recovery != "analytic",
@@ -52,3 +54,14 @@ def test_command_shown_in_the_ui_reproduces_the_run(recovery: str) -> None:
         save_debug=True,
     )
     assert config_from_args(build_parser().parse_args(config_to_args(config))) == config
+
+
+def test_several_times_can_share_or_repeat_the_option() -> None:
+    config = _parse("--only", "0:05-0:12,20-30", "--only", "1:30-")
+    assert config.time_ranges == ((5, 12), (20, 30), (90, float("inf")))
+
+
+def test_unreadable_time_is_explained(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        _parse("--only", "soon")
+    assert "Write it like 0:05-0:12" in capsys.readouterr().err

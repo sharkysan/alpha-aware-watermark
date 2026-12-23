@@ -70,6 +70,8 @@ def plan_inpaint_segments(
             groups[-1] = Scene(groups[-1].start, scene.end)
         else:
             groups.append(scene)
+    if len(groups) > 1 and groups[0].length < min_length:
+        groups[:2] = [Scene(groups[0].start, groups[1].end)]
     return [
         chunk for group in groups for chunk in iter_scene_chunks(group, max_length, context)
     ]

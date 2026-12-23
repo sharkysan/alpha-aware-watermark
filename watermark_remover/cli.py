@@ -10,6 +10,7 @@ from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .progress import PipelineProgress
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS
+from .time_ranges import TimeRange, format_time_range, parse_time_ranges
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +31,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output video; for a folder of videos, the output folder.",
     )
     parser.add_argument("--mask-dir", type=Path)
+    parser.add_argument(
+        "--key-mask",
+        type=Path,
+        metavar="IMAGE",
+        help="Your own mask of the keyframe, white where the watermark is. SAM 2.1 tracks it; "
+        "without SAM 2.1 it is used for every frame.",
+    )
 
     parser.add_argument("--x", type=int)
     parser.add_argument("--y", type=int)
@@ -67,6 +75,14 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=2,
         metavar=("START", "END"),
         help="Process only these frames, for example to test the settings on a short part.",
+    )
+    parser.add_argument(
+        "--only",
+        type=_time_ranges,
+        action="append",
+        metavar="START-END",
+        help="Remove the watermark only between these times, for example 0:05-0:12 or 1:30- "
+        "for the rest; repeat it for several parts. The output is still the whole video.",
     )
     parser.add_argument(
         "--recovery",
@@ -113,6 +129,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _time_ranges(text: str) -> tuple[TimeRange, ...]:
+    try:
+        return parse_time_ranges(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def config_from_args(args: argparse.Namespace) -> PipelineConfig:
     """Translate parsed command-line options into a pipeline configuration."""
     coords = [args.x, args.y, args.w, args.h]
@@ -131,11 +154,13 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         output_path=args.output or args.input.with_name(args.input.stem + "_alpha_clean.mp4"),
         report_path=args.input.with_name(args.input.stem + "_alpha_quality.csv"),
         mask_dir=args.mask_dir,
+        key_mask=args.key_mask,
         regions=tuple(regions),
         mask_source=args.mask_source,
         sam_model=args.sam_model,
         keyframe=args.keyframe,
         frame_range=tuple(args.frames) if args.frames else None,
+        time_ranges=tuple(part for parts in args.only or [] for part in parts),
         recovery=args.recovery,
         detail_recovery=not args.no_detail_recovery,
         temporal_radius=args.temporal_radius,
@@ -165,6 +190,8 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     args += ["--output", str(config.output_path)]
     if config.mask_dir is not None:
         args += ["--mask-dir", str(config.mask_dir)]
+    if config.key_mask is not None:
+        args += ["--key-mask", str(config.key_mask)]
     for region in config.selected_regions:
         args += ["--region", *map(str, (region.x, region.y, region.width, region.height))]
     if config.mask_source == "sam":
@@ -172,6 +199,8 @@ def config_to_args(config: PipelineConfig) -> list[str]:
         args += ["--keyframe", str(config.keyframe)]
     if config.frame_range is not None:
         args += ["--frames", *map(str, config.frame_range)]
+    for part in config.time_ranges:
+        args += ["--only", format_time_range(part)]
     if config.recovery == "analytic":
         args += ["--recovery", "analytic"]
         args += ["--alpha-inpaint", str(config.alpha_inpaint_threshold)]

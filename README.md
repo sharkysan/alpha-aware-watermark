@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml"><img src="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/version-2.0.0-2257e7" alt="Version 2.0.0">
+  <img src="https://img.shields.io/badge/version-2.1.0-2257e7" alt="Version 2.1.0">
   <img src="https://img.shields.io/badge/python-3.10%20to%203.13-2257e7" alt="Python 3.10 to 3.13">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2257e7" alt="MIT licence"></a>
 </p>
@@ -112,7 +112,14 @@ watermark-remove-ui
 
 <img src="docs/images/ui-main.png" alt="The main tab after a run: input and keyframe on the left, watermark region and mask in the middle, result, progress and log on the right" width="100%">
 
-Upload a video, click **Find Logo** or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video. The **Batch** tab processes a folder with the same box and settings. [`UI.md`](UI.md) describes every setting.
+Upload a video, click **Find Logo** or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video.
+
+- **Correct the mask by hand.** If SAM 2.1 misses a part or takes too much, click **Edit Mask** and paint or erase. The correction follows the overlay through the whole video, also when it jumps.
+- **Choose when to remove.** With times like `0:05-0:12, 1:30-` the watermark is removed only there. All other frames keep their picture.
+
+<img src="docs/images/ui-edit-mask.png" alt="The mask editor: the surroundings of the logo are enlarged, the mask is painted blue, with brush and eraser on the left" width="60%">
+
+The **Batch** tab processes a folder with the same box and settings. [`UI.md`](UI.md) describes every setting.
 
 ### Command line
 
@@ -129,9 +136,11 @@ watermark-remove input.mp4 \
 |---|---|
 | `--region X Y W H` | Box around the overlay; repeat it for several overlays |
 | `--find-logo` | Finds a logo that stays in place, instead of `--region` |
-| `--frames START END` | Processes only this part, for example as a test |
+| `--only START-END` | Removes the overlay only between these times, such as `0:05-0:12` or `1:30-`; repeat it for several parts |
+| `--frames START END` | Cuts the output to these frames, for example as a test |
 | `--mask-source sam` | Exact shape with SAM 2.1; the default `region` uses the whole box |
 | `--keyframe N` | Frame the box refers to |
+| `--key-mask IMAGE` | Your own mask of the keyframe, white where the overlay is; SAM 2.1 tracks it |
 | `--mask-dir DIR` | Your own mask for every frame |
 | `--propainter-python FILE` | Python of ProPainter's own environment |
 | `--no-detail-recovery` | Keeps the inpainted picture under translucent overlays |
@@ -183,6 +192,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 
 - **Under opaque overlays the picture is reconstructed, not recovered.** Fine texture is plausible but does not match the original pixel by pixel. Fast motion behind the overlay can look slightly soft.
 - **Detail recovery needs a translucent overlay of one main colour that stays in place** for at least 8 frames while the picture behind it changes.
+- **A mask corrected by hand needs an overlay that keeps its shape.** For subtitles, the correction only counts for the text on the keyframe.
 - **Large overlays are harder**, because less of the background is visible in neighbouring frames.
 - **Re-detection needs a rigid overlay.** If an animated or changing overlay jumps, the mask can stay at the old place until SAM 2.1 finds it again.
 - **Finding logos automatically needs a moving picture.** Jumping logos, subtitles and still shots need a box drawn by hand, and a suggested box should be checked.
@@ -195,6 +205,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 | [`UI.md`](UI.md) | User interface and settings |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Modules, memory, disk space and tests |
 | [`CHECKPOINTS.md`](CHECKPOINTS.md) | Resuming interrupted runs |
+| [`RELEASE_NOTES_2.1.0.md`](RELEASE_NOTES_2.1.0.md) | Changes in version 2.1.0 |
 | [`RELEASE_NOTES_2.0.0.md`](RELEASE_NOTES_2.0.0.md) | Changes in version 2.0.0 |
 | [`SECURITY.md`](SECURITY.md) | Reporting security issues |
 

@@ -37,3 +37,11 @@ def test_inpaint_segments_group_short_scenes_and_split_long_ones() -> None:
     assert (segments[1].load_start, segments[1].load_end) == (60, 168)
     # The two-frame tail scene joins its neighbour, so ProPainter still gets enough frames.
     assert (segments[3].load_start, segments[3].load_end) == (252, 262)
+
+
+def test_short_beginning_joins_the_next_scene() -> None:
+    """A part can start just before a cut; ProPainter fails on a single frame."""
+    segments = plan_inpaint_segments([Scene(99, 100), Scene(100, 500)], 400, 8)
+    assert segments[0].process_start == 99
+    assert min(segment.load_length for segment in segments) > 1
+    assert segments[-1].process_end == 500
