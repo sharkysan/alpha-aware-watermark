@@ -90,7 +90,7 @@ def composite_patches(
     """Blend inpainted patches into the frames, touching only masked pixels."""
     output_dir.mkdir(parents=True, exist_ok=True)
     for index, (frame_path, mask_path) in enumerate(zip(frame_paths, mask_paths, strict=True)):
-        frame = _read(frame_path)
+        frame = _read(frame_path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
         active = [p for p in patches if p.start <= index < p.start + len(p.frames)]
         if active:
             mask = _read(mask_path, cv2.IMREAD_GRAYSCALE)
@@ -100,7 +100,10 @@ def composite_patches(
 
 
 def blend_patch(frame: np.ndarray, patch: np.ndarray, mask: np.ndarray, roi: Region) -> None:
-    """Blend one inpainted ROI into frame in place, with a short feather around the mask."""
+    """Blend one inpainted ROI into frame in place, with a short feather around the mask.
+
+    The frame can have 16 bits per channel; the patch always has 8.
+    """
     if patch.shape[:2] != (roi.height, roi.width):
         patch = cv2.resize(patch, (roi.width, roi.height), interpolation=cv2.INTER_CUBIC)
     rows = slice(roi.y, roi.y + roi.height)
@@ -110,8 +113,9 @@ def blend_patch(frame: np.ndarray, patch: np.ndarray, mask: np.ndarray, roi: Reg
     feathered = cv2.GaussianBlur(cv2.dilate(inside, kernel), (0, 0), BLEND_SIGMA)
     weight = np.maximum(feathered, inside)[..., None]
     original: np.ndarray = frame[rows, columns].astype(np.float32)
-    blended = original * (1.0 - weight) + patch.astype(np.float32) * weight
-    frame[rows, columns] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    limit = np.iinfo(frame.dtype).max
+    blended = original * (1.0 - weight) + patch.astype(np.float32) * (limit / 255 * weight)
+    frame[rows, columns] = np.clip(np.rint(blended), 0, limit).astype(frame.dtype)
 
 
 def _mask_union(mask_paths: Sequence[Path], frame_width: int, frame_height: int) -> np.ndarray:

@@ -5,11 +5,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from .batch import find_videos, run_batch
-from .models import MASK_SOURCES, RECOVERY_MODES, PipelineConfig, Region
+from .color import OUTPUT_FORMATS
+from .models import ENGINES, MASK_SOURCES, RECOVERY_MODES, PipelineConfig, Region
 from .overlay_finder import find_static_overlays, sample_video
 from .pipeline import WatermarkRemovalPipeline
 from .progress import PipelineProgress
 from .sam21 import DEFAULT_SAM_MODEL, SAM_MODELS
+from .subtitle_finder import SubtitleArea, find_subtitles
 from .time_ranges import TimeRange, format_time_range, parse_time_ranges
 
 
@@ -23,6 +25,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--propainter-python",
         type=Path,
         help="Python executable of the environment where ProPainter is installed.",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=ENGINES,
+        default="propainter",
+        help="'diffueraser' paints new detail over ProPainter's result, for opaque overlays. It "
+        "is slower and needs much more GPU memory.",
+    )
+    parser.add_argument(
+        "--diffueraser", type=Path, metavar="DIR", help="DiffuEraser directory with its weights."
+    )
+    parser.add_argument(
+        "--diffueraser-python",
+        type=Path,
+        metavar="FILE",
+        help="Python executable of the environment where DiffuEraser is installed.",
     )
     parser.add_argument(
         "-o",
@@ -55,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--find-logo",
         action="store_true",
         help="Find a logo that stays in place, instead of giving its box with --region.",
+    )
+    parser.add_argument(
+        "--find-subtitles",
+        action="store_true",
+        help="Find burned-in subtitles and a keyframe that shows some.",
     )
     parser.add_argument(
         "--mask-source",
@@ -115,6 +138,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resize-ratio", type=float, default=1.0)
     parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--roi-padding", type=int, default=32)
+    parser.add_argument(
+        "--format",
+        choices=OUTPUT_FORMATS,
+        default="h264",
+        help="h264 plays everywhere, h265 makes smaller files, and h265-10bit keeps the "
+        "colours of HDR and 10-bit videos.",
+    )
+    parser.add_argument(
+        "--quality",
+        type=int,
+        default=18,
+        metavar="CRF",
+        help="Lower is better and larger; 18 looks like the source.",
+    )
     parser.add_argument("--save-debug", action="store_true")
     parser.add_argument(
         "--resume",
@@ -151,6 +188,9 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         input_path=args.input,
         propainter_dir=args.propainter,
         propainter_python=args.propainter_python,
+        engine=args.engine,
+        diffueraser_dir=args.diffueraser,
+        diffueraser_python=args.diffueraser_python,
         output_path=args.output or args.input.with_name(args.input.stem + "_alpha_clean.mp4"),
         report_path=args.input.with_name(args.input.stem + "_alpha_quality.csv"),
         mask_dir=args.mask_dir,
@@ -176,6 +216,8 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         resize_ratio=args.resize_ratio,
         fp16=args.fp16,
         roi_padding=args.roi_padding,
+        output_format=args.format,
+        quality=args.quality,
         save_debug=args.save_debug,
         resume=args.resume,
         checkpoint_dir=args.checkpoint_dir,
@@ -187,6 +229,10 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     args = [str(config.input_path), "--propainter", str(config.propainter_dir)]
     if config.propainter_python is not None:
         args += ["--propainter-python", str(config.propainter_python)]
+    if config.engine == "diffueraser":
+        args += ["--engine", "diffueraser", "--diffueraser", str(config.diffueraser_dir)]
+        if config.diffueraser_python is not None:
+            args += ["--diffueraser-python", str(config.diffueraser_python)]
     args += ["--output", str(config.output_path)]
     if config.mask_dir is not None:
         args += ["--mask-dir", str(config.mask_dir)]
@@ -218,6 +264,7 @@ def config_to_args(config: PipelineConfig) -> list[str]:
     args += ["--ref-stride", str(config.ref_stride)]
     args += ["--resize-ratio", str(config.resize_ratio)]
     args += ["--roi-padding", str(config.roi_padding)]
+    args += ["--format", config.output_format, "--quality", str(config.quality)]
     args += [
         flag
         for flag, enabled in (("--fp16", config.fp16), ("--save-debug", config.save_debug))
@@ -233,6 +280,19 @@ def _find_logo(video: Path) -> tuple[Region, ...]:
     box = found[0]
     print(f"Logo found: --region {box.x} {box.y} {box.width} {box.height}", flush=True)
     return (box,)
+
+
+def _find_subtitles(video: Path) -> SubtitleArea:
+    found = find_subtitles(video)
+    if found is None:
+        raise SystemExit("No subtitles were found. Give their box with --region X Y W H.")
+    box = found.region
+    print(
+        f"Subtitles found: --region {box.x} {box.y} {box.width} {box.height} "
+        f"--keyframe {found.keyframe}",
+        flush=True,
+    )
+    return found
 
 
 def _run_with_progress(config: PipelineConfig) -> Path:
@@ -266,10 +326,16 @@ def _run_folder(folder: Path, output_dir: Path, template: PipelineConfig) -> int
 def main() -> None:
     args = build_parser().parse_args()
     config = config_from_args(args)
-    if args.find_logo:
-        if config.selected_regions or args.input.is_dir():
-            raise SystemExit("--find-logo works on one video without --region.")
-        config = replace(config, regions=_find_logo(args.input))
+    if args.find_logo or args.find_subtitles:
+        if config.selected_regions or args.input.is_dir() or args.find_logo == args.find_subtitles:
+            raise SystemExit(
+                "Use either --find-logo or --find-subtitles, on one video and without --region."
+            )
+        if args.find_logo:
+            config = replace(config, regions=_find_logo(args.input))
+        else:
+            found = _find_subtitles(args.input)
+            config = replace(config, regions=(found.region,), keyframe=found.keyframe)
     if args.input.is_dir():
         if args.mask_dir is not None:
             raise SystemExit("--mask-dir belongs to one video and cannot be used with a folder.")

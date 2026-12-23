@@ -19,6 +19,7 @@ def estimate_disk_space(
     frame_count: int,
     input_size_bytes: int,
     save_debug: bool,
+    deep: bool = False,
 ) -> DiskSpaceEstimate:
     """Return conservative scratch/output space estimates for one pipeline run."""
     if width <= 0 or height <= 0:
@@ -33,7 +34,8 @@ def estimate_disk_space(
 
     # Worst-case-ish uncompressed equivalents for the frame sets materialized by
     # the pipeline: source RGB, analytic RGB, residual mask, and inpainted RGB.
-    bytes_per_pixel = 3 + 3 + 1 + 3
+    channel_bytes = 2 if deep else 1
+    bytes_per_pixel = (3 + 3 + 3) * channel_bytes + 1
     if save_debug:
         # Alpha and confidence are stored as two additional grayscale images.
         bytes_per_pixel += 2

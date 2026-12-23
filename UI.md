@@ -23,7 +23,7 @@ Gradio starts a local web application and prints its local address in the termin
 1. **Input Video**: drop a file. The preflight check runs automatically.
 2. **Processing Mode**: choose one watermark or several regions.
 3. **Keyframe**: pick a frame where the watermark is easy to see, with the slider or the thumbnails.
-4. **Select Watermark Region**: click **Find Logo** for a suggestion, or drag a box around the watermark. The box can be moved and resized.
+4. **Select Watermark Region**: click **Find Logo** or **Find Subtitles** for a suggestion, or drag a box around the watermark. The box can be moved and resized.
 5. **Confirm Region**: SAM 2.1 finds the exact shape and shows it as a mask. If the mask misses parts, adjust the box and confirm again, or correct it by hand (see below). Logos that jump are found again automatically.
 6. **Test 2 Seconds First**: check the result on a short part around the keyframe. It is shown in the preview and not saved to the output directory.
 7. **Start Processing**: SAM 2.1 tracks the mask in both directions, then ProPainter fills the covered pixels.
@@ -37,6 +37,20 @@ Confirming is a preview. A run without it uses the same box and gives the same m
 SAM 2.1 tracks the corrected mask through the video. As long as the watermark keeps its shape, your drawing is used in every frame at the place where SAM 2.1 sees it, and erased areas stay erased. When the shape changes, for example with the next subtitle, SAM 2.1's own mask is used from there on.
 
 A correction belongs to its box and keyframe. If you change one of them, confirm the region again. With **Rectangle** as the mask in the Settings tab, the drawing is used unchanged for every frame.
+
+### Check the mask in the whole video
+
+**Check Mask in Whole Video** runs only the tracking, which is much faster than a full run. Then:
+
+1. Move the **Frame** slider. The picture shows the mask of each frame.
+2. **Next Place** jumps to frames where the mask may be wrong: SAM 2.1 lost the watermark there, or the mask is much smaller or larger than usual.
+3. **Edit Mask** corrects the shown frame. The correction is tracked in both directions, up to the middle between it and the next corrected frame.
+
+**Start Processing** then uses exactly these masks. If you move the box, choose another keyframe or confirm the region again, the check starts over.
+
+### Compare before and after
+
+After a run or a test, **Before / After** shows both pictures with a divider that you can drag. The view has no sound and is at most 1280 pixels wide; the saved video is not affected.
 
 ### Remove only between certain times
 
@@ -77,8 +91,7 @@ The preflight runs the selected interpreter from the ProPainter directory and ve
 
 ## Remembering your paths
 
-Both ProPainter fields in the Settings tab can be pre-filled at startup so you do not retype them
-after every restart. Copy `.env.example` to `.env` in the project root and set:
+Click **Save Paths** in the Settings tab, and the paths are filled in at the next start. They are stored in the file `.env` in the project root; other lines in it stay as they are. You can also edit the file yourself. Copy `.env.example` to `.env` and set:
 
 ```dotenv
 WATERMARK_PROPAINTER_DIR=C:\Work\ProPainter
@@ -106,6 +119,8 @@ Videos must have the same picture shape as the example; other resolutions are fi
 - **ProPainter**: directory and Python executable.
 - **Watermark detection**: SAM 2.1 or the plain rectangle, the SAM 2.1 model, or a directory with your own per-frame masks, which replaces both.
 - **Removal**: inpaint the full mask (recommended), or try alpha recovery first for moving or flickering marks. *Recover real detail under translucent overlays* computes the true picture where the overlay lets it through.
+  *Engine* adds DiffuEraser after ProPainter, see the README.
+- **Finished video**: format, compression, and whether stopped runs can continue. Finished parts are kept in `.alpha_wm_checkpoints` in the output directory until the run is complete. Delete that folder if you do not want to continue a run.
 - **Quality and speed**: presets and the individual ProPainter values. Raise *Mask growth* when a thin outline of the watermark remains.
 - **Scenes and debugging**: scene detection, chunk size and debug frames.
 

@@ -8,9 +8,14 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .color import probe_color
 from .disk import estimate_disk_space
+from .infra import DiffuEraserAdapter, SubprocessCommandRunner
 from .sam21 import sam_available
 from .video import probe_video
+
+# Importing PyTorch can take a minute on a busy computer.
+ENVIRONMENT_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -27,8 +32,14 @@ def build_ui_preflight_report(
     propainter_python: str | Path | None = None,
     save_debug: bool = False,
     use_sam: bool = False,
+    output_format: str = "h264",
+    diffueraser_dir: str | Path | None = None,
+    diffueraser_python: str | Path | None = None,
 ) -> UiPreflightReport:
-    """Return a human-readable readiness report for one prospective UI run."""
+    """Return a human-readable readiness report for one prospective UI run.
+
+    ``diffueraser_dir`` is None when DiffuEraser is not used.
+    """
     issues: list[str] = []
     rows: list[tuple[str, str]] = []
 
@@ -55,7 +66,14 @@ def build_ui_preflight_report(
             frame_count=frame_count,
             input_size_bytes=input_path.stat().st_size,
             save_debug=save_debug,
+            deep=output_format == "h265-10bit",
         )
+        color = probe_color(input_path, height)
+        if color.hdr and output_format != "h265-10bit":
+            issues.append(
+                "This is an HDR video. Choose H.265 10-bit in the Settings tab, or its colours "
+                "will look pale."
+            )
         scratch_probe = _nearest_existing_path(Path(tempfile.gettempdir()))
         output_probe = _nearest_existing_path(destination)
         scratch_free = shutil.disk_usage(scratch_probe).free
@@ -125,6 +143,12 @@ def build_ui_preflight_report(
         if environment_result[1] is not None:
             issues.append(environment_result[1])
 
+    if diffueraser_dir is not None:
+        problem = _check_diffueraser(diffueraser_dir, diffueraser_python)
+        rows.append(("DiffuEraser", problem or "Found, with its weights"))
+        if problem is not None:
+            issues.append(problem)
+
     ready = not issues
     title = "✅ Ready to process" if ready else "⚠️ Preflight needs attention"
     lines = [f"### {title}", "", "| Check | Result |", "|---|---|"]
@@ -132,6 +156,20 @@ def build_ui_preflight_report(
     if issues:
         lines.extend(["", "**Issues**", *[f"- {issue}" for issue in issues]])
     return UiPreflightReport(ready=ready, markdown="\n".join(lines))
+
+
+def _check_diffueraser(folder: str | Path, python: str | Path | None) -> str | None:
+    """Return what is wrong with the DiffuEraser installation, or None."""
+    if not str(folder).strip():
+        return "Set the DiffuEraser directory in the Settings tab, or choose ProPainter."
+    program = Path(python).expanduser() if python and str(python).strip() else None
+    try:
+        DiffuEraserAdapter(
+            Path(folder).expanduser(), SubprocessCommandRunner(), program
+        ).validate()
+    except FileNotFoundError as exc:
+        return str(exc)
+    return None
 
 
 def _resolve_python(value: str | Path | None) -> Path:
@@ -155,9 +193,14 @@ def _check_propainter_environment(
             check=True,
             text=True,
             capture_output=True,
-            timeout=30,
+            timeout=ENVIRONMENT_SECONDS,
         )
-    except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        return "No answer yet", (
+            f"ProPainter Python did not answer within {ENVIRONMENT_SECONDS} seconds. The computer "
+            "may be busy; check again."
+        )
+    except (subprocess.CalledProcessError, OSError) as exc:
         stderr = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)
         detail = str(stderr).strip().splitlines()[-1] if str(stderr).strip() else str(exc)
         return "Import check failed", f"ProPainter Python environment is not ready: {detail}"

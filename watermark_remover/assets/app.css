@@ -230,6 +230,37 @@ body, gradio-app { background: #edf1f7 !important; }
 #time-ranges { padding: 0; }
 #time-ranges label > span { font-size: 14px; font-weight: 600; color: var(--ink); }
 
+/* Finding the overlay comes before the picture, because it can place the box. */
+#finders { gap: var(--s2); }
+#finders button { min-width: 0 !important; }
+
+/* The checked video: the slider shares the look of the keyframe. */
+#review { margin-top: var(--s1); padding-top: var(--s3); border-top: 1px solid var(--line); gap: var(--s2) !important; }
+#review .muted { margin: 0; }
+#review-frame { overflow: visible !important; }
+#review-frame .head label span { margin: 0; padding: 0; font-size: 14px; font-weight: 600; color: var(--ink); background: transparent; }
+#review-frame .tab-like-container { height: 32px; border: 0; background: transparent; }
+#review-frame .head input[type=number] { box-sizing: border-box; width: 66px; height: 31px; padding: 0 4px; border: 1px solid var(--field-line); border-radius: 7px; font-size: 14px; text-align: center; background: #fff; font-variant-numeric: tabular-nums; }
+#review-frame .head button { display: none; }
+#review-frame .min_value, #review-frame .max_value { color: var(--soft); }
+.field-action { align-self: flex-start; width: auto !important; min-width: 140px; }
+
+/* Before/after view: one picture with a divider that follows the pointer or the arrow keys. */
+#compare-source { display: none !important; }
+.comparison { position: relative; overflow: hidden; border-radius: 10px; background: var(--stage); }
+.comparison canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }
+.ready .comparison canvas { aspect-ratio: auto; }
+.comparison .edge { position: absolute; inset: 0 auto 0 var(--edge, 50%); width: 3px; margin-left: -1.5px; background: var(--sky); pointer-events: none; }
+.comparison .edge::after { content: ""; position: absolute; top: 50%; left: 50%; width: 26px; height: 26px; border-radius: 6px; background: var(--sky); transform: translate(-50%, -50%); }
+/* Below the picture, because logos like to sit in its corners. */
+.comparison-sides { display: flex; justify-content: space-between; margin-top: var(--s2); font-size: 13px; font-weight: 600; color: #3b4960; }
+.comparison .divider-handle { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+.comparison:has(.divider-handle:focus-visible) { outline: 2px solid var(--blue); outline-offset: 2px; }
+.comparison-bar { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s2); }
+.comparison-bar .toggle { min-width: 74px; padding: 6px 14px; border: 1px solid var(--field-line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; font-weight: 500; cursor: pointer; }
+.comparison-bar .toggle:hover { background: var(--blue-soft); border-color: #aebfe0; }
+.comparison-bar .position { flex: 1; min-width: 0; accent-color: var(--blue); }
+
 /* 7. Progress and 8. log */
 .progress-panel { display: grid; gap: var(--s2); font-size: 14px; }
 .progress-row { display: flex; justify-content: space-between; gap: var(--s1) 14px; flex-wrap: wrap; }

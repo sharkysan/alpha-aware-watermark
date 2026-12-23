@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -11,11 +12,13 @@ from typing import Any
 from .chunks import FrameChunk
 from .models import PipelineConfig, QualityMetrics
 
-CHECKPOINT_ALGORITHM_VERSION = 2
+CHECKPOINT_ALGORITHM_VERSION = 3
+_SAMPLE_BYTES = 1024 * 1024
+DEFAULT_FOLDER = ".alpha_wm_checkpoints"
 
 
 class CheckpointStore:
-    """Persistent analytic/residual chunk checkpoints for interrupted runs."""
+    """Persistent masks, frames and inpainted parts of interrupted runs."""
 
     def __init__(self, config: PipelineConfig) -> None:
         self.config = config
@@ -25,6 +28,7 @@ class CheckpointStore:
         self.debug_dir = self.root / "debug"
         self.sam_mask_dir = self.root / "sam_masks"
         self.chunk_dir = self.root / "chunks"
+        self.patch_dir = self.root / "inpainted"
         self.manifest_path = self.root / "manifest.json"
         self.fingerprint = build_checkpoint_fingerprint(config)
 
@@ -78,10 +82,42 @@ class CheckpointStore:
         temp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         temp_path.replace(record_path)
 
+    def load_patch(self, name: str, identity: dict[str, Any]) -> list[Path] | None:
+        """Return the frames of a finished inpainting part made with the same settings."""
+        try:
+            record = json.loads((self.patch_dir / f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(record, dict) or record.get("identity") != identity:
+            return None
+        frames = [self.patch_dir / name / f"{i:05d}.png" for i in range(record.get("frames", 0))]
+        return frames if frames and all(_nonempty_file(frame) for frame in frames) else None
+
+    def save_patch(
+        self, name: str, identity: dict[str, Any], frames: Sequence[Path]
+    ) -> list[Path]:
+        """Keep the frames of a finished part; the record is written last."""
+        folder = self.patch_dir / name
+        record = self.patch_dir / f"{name}.json"
+        record.unlink(missing_ok=True)
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        kept = [
+            Path(shutil.move(frame, folder / f"{index:05d}.png"))
+            for index, frame in enumerate(frames)
+        ]
+        temporary = record.with_suffix(".tmp")
+        payload = {"identity": identity, "frames": len(kept)}
+        temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        temporary.replace(record)
+        return kept
+
     def cleanup(self) -> None:
         """Remove checkpoint data after a fully successful pipeline run."""
         if self.root.exists():
             shutil.rmtree(self.root)
+        if self.root.parent.name == DEFAULT_FOLDER and not any(self.root.parent.iterdir()):
+            self.root.parent.rmdir()
 
     def _manifest_matches(self) -> bool:
         try:
@@ -108,7 +144,7 @@ def build_checkpoint_fingerprint(config: PipelineConfig) -> str:
         "input": {
             "path": str(config.input_path.expanduser().resolve()),
             "size": input_stat.st_size,
-            "mtime_ns": input_stat.st_mtime_ns,
+            "content": _content_sample(config.input_path, input_stat.st_size),
         },
         "mask_dir": _mask_directory_identity(config.mask_dir),
         "key_mask": hashlib.sha256(config.key_mask.read_bytes()).hexdigest()
@@ -131,6 +167,7 @@ def build_checkpoint_fingerprint(config: PipelineConfig) -> str:
         "analytic_confidence_min": config.analytic_confidence_min,
         "residual_dilate": config.residual_dilate,
         "save_debug": config.save_debug,
+        "deep": config.output_format == "h265-10bit",
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -140,7 +177,7 @@ def _checkpoint_root(config: PipelineConfig) -> Path:
     parent = (
         config.checkpoint_dir.expanduser()
         if config.checkpoint_dir is not None
-        else config.output_path.parent / ".alpha_wm_checkpoints"
+        else config.output_path.parent / DEFAULT_FOLDER
     )
     # The hash keeps videos with equal names apart, and the name can never leave the parent.
     source = str(config.input_path.expanduser().resolve())
@@ -167,6 +204,19 @@ def _mask_directory_identity(mask_dir: Path | None) -> list[dict[str, int | str]
             }
         )
     return entries
+
+
+def _content_sample(path: Path, size: int) -> str:
+    """Hash the start, middle and end of a file.
+
+    The date is no help here: uploading the same video again gives it a new one.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for position in sorted({0, max(0, size // 2), max(0, size - _SAMPLE_BYTES)}):
+            file.seek(position)
+            digest.update(file.read(_SAMPLE_BYTES))
+    return digest.hexdigest()
 
 
 def _nonempty_file(path: Path) -> bool:

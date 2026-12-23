@@ -31,7 +31,7 @@ The pipeline creates a dedicated child folder for each video inside that parent.
 
 Checkpoint reuse is guarded by a fingerprint containing:
 
-- source video path, size and modification timestamp;
+- source video path, size and samples of its content;
 - mask-directory file identities when masks are used;
 - the content of a keyframe mask drawn by hand;
 - the chosen times;
@@ -45,10 +45,14 @@ Checkpoint reuse is guarded by a fingerprint containing:
 
 When the fingerprint changes, stale checkpoint state is discarded before processing begins.
 
+Finished ProPainter parts are kept too. Each one has its own record with its frames, its area and the inpainting settings, so changing these settings repeats only this step.
+
 A chunk is reusable only when its completion record is valid and every expected analytic and residual PNG exists and is non-empty. Partially written chunks are processed again.
 
 ## Lifecycle
 
 Checkpoint data is retained when processing fails or is interrupted. After the output video and quality report are written successfully, the per-input checkpoint directory is removed automatically.
 
-SAM 2.1 masks and the prepared frames and masks are checkpointed. Source-frame extraction and the final ProPainter pass are repeated after a restart.
+SAM 2.1 masks, the prepared frames and masks, and finished ProPainter parts are checkpointed. Source-frame extraction is repeated after a restart, and so is SAM 2.1 tracking that was not finished.
+
+The UI uses checkpoints by default; turn off **Continue stopped runs** in the Settings tab to avoid them.

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .batch import BatchItem
 from .time_ranges import format_time
-from .ui_media import VideoInfo
+from .ui_media import MaskPreview, VideoInfo
 from .ui_theme import LOGO_SVG
 
 REPORT_HEADERS = ["Frame", "Mask pixels", "Inpainted pixels", "Mean alpha", "Mean confidence"]
@@ -66,9 +66,20 @@ def render_file_card(info: VideoInfo | None) -> str:
     )
 
 
-def render_mask_title(corrected: bool) -> str:
-    pill = '<span class="pill">Corrected</span>' if corrected else ""
-    return f'<div class="title-row"><h3>SAM 2.1 Mask Preview (Keyframe)</h3>{pill}</div>'
+def render_mask_title(preview: MaskPreview | None) -> str:
+    title, pill = "SAM 2.1 Mask Preview (Keyframe)", ""
+    if preview is not None and preview.reviewed:
+        title = f"Mask on Frame {preview.keyframe}"
+    if preview is not None and preview.corrected:
+        pill = '<span class="pill">Corrected</span>'
+    return f'<div class="title-row"><h3>{title}</h3>{pill}</div>'
+
+
+def render_review_summary(places: Sequence[int]) -> str:
+    if not places:
+        return '<p class="muted">SAM 2.1 found the watermark in every frame.</p>'
+    count = "one place" if len(places) == 1 else f"{len(places)} places"
+    return f'<p class="muted">Look at {count} where the mask may be wrong.</p>'
 
 
 def render_keyframe_total(info: VideoInfo | None, keyframe: int = 0) -> str:

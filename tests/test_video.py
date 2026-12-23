@@ -33,5 +33,6 @@ def test_extract_frames_can_be_limited_to_a_part(tmp_path: Path) -> None:
     runner = ExtractRunner()
     extract_frames(tmp_path / "input.mp4", tmp_path / "frames", runner, frame_range=(40, 90))
     command = runner.calls[0]
-    assert "trim=start_frame=40:end_frame=90,setpts=PTS-STARTPTS" in command
+    filters = command[command.index("-vf") + 1]
+    assert filters.startswith("trim=start_frame=40:end_frame=90,setpts=PTS-STARTPTS,")
     assert command[command.index("-frames:v") + 1] == "50"

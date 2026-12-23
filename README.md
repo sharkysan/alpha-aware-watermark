@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml"><img src="https://github.com/sharkysan/alpha-aware-watermark/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/version-2.1.0-2257e7" alt="Version 2.1.0">
+  <img src="https://img.shields.io/badge/version-2.2.0-2257e7" alt="Version 2.2.0">
   <img src="https://img.shields.io/badge/python-3.10%20to%203.13-2257e7" alt="Python 3.10 to 3.13">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2257e7" alt="MIT licence"></a>
 </p>
@@ -110,12 +110,15 @@ The PyTorch line is for NVIDIA GPUs on Windows; choose another build on [pytorch
 watermark-remove-ui
 ```
 
-<img src="docs/images/ui-main.png" alt="The main tab after a run: input and keyframe on the left, watermark region and mask in the middle, result, progress and log on the right" width="100%">
+<img src="docs/images/ui-main.png" alt="The main tab after a run: input and keyframe on the left, watermark region and mask in the middle, and the before/after view, progress and log on the right" width="100%">
 
-Upload a video, click **Find Logo** or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video.
+Upload a video, click **Find Logo** or **Find Subtitles**, or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video, and **Before / After** compares it with the source.
 
+- **Check the mask before the long run.** **Check Mask in Whole Video** tracks the mask without removing anything yet. Move through the frames, jump to doubtful places and correct the mask on any frame.
 - **Correct the mask by hand.** If SAM 2.1 misses a part or takes too much, click **Edit Mask** and paint or erase. The correction follows the overlay through the whole video, also when it jumps.
 - **Choose when to remove.** With times like `0:05-0:12, 1:30-` the watermark is removed only there. All other frames keep their picture.
+- **Stop and continue.** A stopped run continues with the parts that are missing.
+- **Choose the format.** H.264, smaller H.265, or 10-bit H.265 for HDR videos.
 
 <img src="docs/images/ui-edit-mask.png" alt="The mask editor: the surroundings of the logo are enlarged, the mask is painted blue, with brush and eraser on the left" width="60%">
 
@@ -136,6 +139,7 @@ watermark-remove input.mp4 \
 |---|---|
 | `--region X Y W H` | Box around the overlay; repeat it for several overlays |
 | `--find-logo` | Finds a logo that stays in place, instead of `--region` |
+| `--find-subtitles` | Finds burned-in subtitles and a good keyframe, instead of `--region` |
 | `--only START-END` | Removes the overlay only between these times, such as `0:05-0:12` or `1:30-`; repeat it for several parts |
 | `--frames START END` | Cuts the output to these frames, for example as a test |
 | `--mask-source sam` | Exact shape with SAM 2.1; the default `region` uses the whole box |
@@ -146,11 +150,27 @@ watermark-remove input.mp4 \
 | `--no-detail-recovery` | Keeps the inpainted picture under translucent overlays |
 | `--residual-dilate N` | Grows the mask when a thin outline remains |
 | `--resize-ratio R` | Lower values are faster and need less GPU memory |
-| `--resume` | Continues an interrupted run |
+| `--resume` | Keeps finished parts and continues an interrupted run |
+| `--format FORMAT` | `h264`, `h265`, or `h265-10bit` for HDR and 10-bit videos |
+| `--quality CRF` | Lower is better and larger; the default is 18 |
+| `--engine diffueraser` | Lets DiffuEraser paint new detail over ProPainter's result, see below |
 
 Give a folder instead of a video to process every video in it. Finished videos are skipped when you start again, and one failed video does not stop the others.
 
 `watermark-remove --help` lists all options.
+
+### Optional: more detail with DiffuEraser
+
+Under opaque logos and subtitles, ProPainter can leave soft spots. [DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser) [6] paints new detail over them with a diffusion model. Install it with its weights as its README describes, then use `--engine diffueraser --diffueraser DIR --diffueraser-python FILE`, or choose it in the Settings tab.
+
+It is an option and not the default, because sharper is not the same as closer to the original:
+
+| Opaque subtitles, 28 frames | MAE ↓ | PSNR ↑ | Flicker ↓ | Detail (original: 26.2) |
+|---|---:|---:|---:|---:|
+| ProPainter | **12.7** | **22.5** | **14.2** | 14.9 |
+| ProPainter, then DiffuEraser | 13.6 | 21.8 | 15.7 | **16.3** |
+
+Detail is the mean strength of the Laplacian. On an area of 600×200 pixels, DiffuEraser needed 48 seconds for 34 frames and 5.9 GB of GPU memory. Under translucent logos, detail recovery already brings back the real picture, so DiffuEraser is not needed there.
 
 ## Evaluation
 
@@ -195,7 +215,9 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 - **A mask corrected by hand needs an overlay that keeps its shape.** For subtitles, the correction only counts for the text on the keyframe.
 - **Large overlays are harder**, because less of the background is visible in neighbouring frames.
 - **Re-detection needs a rigid overlay.** If an animated or changing overlay jumps, the mask can stay at the old place until SAM 2.1 finds it again.
-- **Finding logos automatically needs a moving picture.** Jumping logos, subtitles and still shots need a box drawn by hand, and a suggested box should be checked.
+- **Finding logos automatically needs a moving picture.** Jumping logos and still shots need a box drawn by hand, and a suggested box should be checked.
+- **Finding subtitles needs centred text that changes.** Other text needs a box drawn by hand.
+- **HDR metadata is not complete.** 10-bit output keeps the colours and their tags, but not Dolby Vision or the brightness data of the mastering display.
 - **The evaluation is small.** Few clips and one logo style are not a benchmark.
 
 ## Documentation
@@ -205,6 +227,7 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 | [`UI.md`](UI.md) | User interface and settings |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Modules, memory, disk space and tests |
 | [`CHECKPOINTS.md`](CHECKPOINTS.md) | Resuming interrupted runs |
+| [`RELEASE_NOTES_2.2.0.md`](RELEASE_NOTES_2.2.0.md) | Changes in version 2.2.0 |
 | [`RELEASE_NOTES_2.1.0.md`](RELEASE_NOTES_2.1.0.md) | Changes in version 2.1.0 |
 | [`RELEASE_NOTES_2.0.0.md`](RELEASE_NOTES_2.0.0.md) | Changes in version 2.0.0 |
 | [`SECURITY.md`](SECURITY.md) | Reporting security issues |
@@ -216,9 +239,10 @@ python tools/evaluate.py original.mp4 marked.mp4 result.mp4
 3. A. Telea. *An Image Inpainting Technique Based on the Fast Marching Method.* Journal of Graphics Tools, 2004.
 4. Z. Wang, A. C. Bovik, H. R. Sheikh, E. P. Simoncelli. *Image Quality Assessment: From Error Visibility to Structural Similarity.* IEEE Transactions on Image Processing, 2004.
 5. T. Dekel, M. Rubinstein, C. Liu, W. T. Freeman. *On the Effectiveness of Visible Watermarks.* CVPR 2017. [Open access](https://openaccess.thecvf.com/content_cvpr_2017/html/Dekel_On_the_Effectiveness_CVPR_2017_paper.html)
+6. X. Li, H. Xue, P. Ren, L. Bo. *DiffuEraser: A Diffusion Model for Video Inpainting.* 2025. [arXiv:2501.10018](https://arxiv.org/abs/2501.10018)
 
 Footage in the demos: [*Peacock walking and eating*](https://commons.wikimedia.org/wiki/File:Peacock_walking_and_eating.webm) by Mx. Granger, CC0.
 
 ## Licence
 
-The source code is licensed under the [MIT licence](LICENSE). External components have their own terms. In particular, **ProPainter allows non-commercial use only**. SAM 2.1 is licensed under Apache 2.0. The user interface embeds the typeface Instrument Sans under the [SIL Open Font License](watermark_remover/assets/instrument-sans-OFL.txt).
+The source code is licensed under the [MIT licence](LICENSE). External components have their own terms. In particular, **ProPainter allows non-commercial use only**. SAM 2.1, DiffuEraser and the included [text detection model](https://github.com/opencv/opencv_zoo/tree/main/models/text_detection_ppocr) (PP-OCRv3) are licensed under Apache 2.0. The user interface embeds the typeface Instrument Sans under the [SIL Open Font License](watermark_remover/assets/instrument-sans-OFL.txt).

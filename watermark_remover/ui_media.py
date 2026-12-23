@@ -46,8 +46,11 @@ class MaskPreview:
     mask: np.ndarray
     keyframe: int
     regions: tuple[Region, ...]
-    # The mask as an image file, once it was corrected by hand.
+    # The mask as an image file, once it was corrected by hand before the check.
     file: str | None = None
+    corrected: bool = False
+    # Whether this is a frame of the checked video instead of the confirmed keyframe.
+    reviewed: bool = False
 
 
 def read_video_info(path: str | Path) -> VideoInfo:
@@ -118,8 +121,13 @@ def blend_mask_preview(frame: np.ndarray, mask: np.ndarray, opacity: float) -> n
 
 
 def painting_area(preview: MaskPreview) -> Region:
-    """Return the mask and the boxes with their surroundings, which is what the editor shows."""
+    """Return the mask and the boxes with their surroundings, which is what the editor shows.
+
+    In the checked video the mask can be at a wrong place, so there it is the whole picture.
+    """
     height, width = preview.mask.shape
+    if preview.reviewed:
+        return Region(0, 0, width, height)
     x, y, mask_width, mask_height = cv2.boundingRect(preview.mask)
     places = [*preview.regions, Region(x, y, mask_width, mask_height)]
     left = min(place.x for place in places)

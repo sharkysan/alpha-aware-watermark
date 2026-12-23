@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .color import MAX_QUALITY, OUTPUT_FORMATS
 from .time_ranges import TimeRange, validate_time_ranges
 
 
@@ -25,6 +26,7 @@ class Region:
 
 MASK_SOURCES = ("region", "sam")
 RECOVERY_MODES = ("inpaint", "analytic")
+ENGINES = ("propainter", "diffueraser")
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,10 @@ class PipelineConfig:
     # Seconds in which the watermark is removed; the rest of the video stays as it is.
     time_ranges: tuple[TimeRange, ...] = ()
     recovery: str = "inpaint"
+    # DiffuEraser refines what ProPainter painted, in its own directory and environment.
+    engine: str = "propainter"
+    diffueraser_dir: Path | None = None
+    diffueraser_python: Path | None = None
     detail_recovery: bool = True
     temporal_radius: int = 2
     chunk_size: int = 24
@@ -73,6 +79,9 @@ class PipelineConfig:
     resize_ratio: float = 1.0
     fp16: bool = False
     roi_padding: int = 32
+    output_format: str = "h264"
+    # The encoder's CRF: lower is better and larger.
+    quality: int = 18
     save_debug: bool = False
     resume: bool = False
     checkpoint_dir: Path | None = None
@@ -128,5 +137,15 @@ class PipelineConfig:
             raise ValueError("resize_ratio must be > 0")
         if self.roi_padding < 0:
             raise ValueError("roi_padding must be >= 0")
+        if self.engine not in ENGINES:
+            raise ValueError(f"engine must be one of: {', '.join(ENGINES)}")
+        if self.engine == "diffueraser" and self.diffueraser_dir is None:
+            raise ValueError("engine diffueraser needs diffueraser_dir")
+        if self.output_format not in OUTPUT_FORMATS:
+            raise ValueError(f"output_format must be one of: {', '.join(OUTPUT_FORMATS)}")
+        if self.output_format == "h265-10bit" and self.recovery == "analytic":
+            raise ValueError("10-bit output works only with the recovery method inpaint")
+        if not 0 <= self.quality <= MAX_QUALITY:
+            raise ValueError(f"quality must be in [0, {MAX_QUALITY}]")
         if self.checkpoint_dir is not None and not self.resume:
             raise ValueError("checkpoint_dir requires resume=True")

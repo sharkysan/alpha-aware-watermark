@@ -7,7 +7,7 @@ import importlib.util
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,8 @@ class TrackSummary:
 
     relocated: int = 0
     reused: int = 0
+    # Frames without a mask of their own, which may show the overlay at a wrong place.
+    doubtful: tuple[int, ...] = field(default=(), compare=False)
 
 
 class SamUnavailableError(RuntimeError):
@@ -137,13 +139,14 @@ class Sam21Segmenter:
         output_dir: Path,
         *,
         key_mask: np.ndarray | None = None,
+        own_mask: np.ndarray | None = None,
         on_progress: TrackProgress | None = None,
         cancel: CancelToken | None = None,
     ) -> TrackSummary:
         """Write one mask per frame and report how often tracking needed help.
 
         ``key_mask`` is the exact shape on the keyframe; without it, SAM 2.1 finds the
-        shape inside the boxes.
+        shape inside the boxes. ``own_mask`` is what SAM 2.1 saw there before the correction.
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         token = cancel or CancelToken()
@@ -159,7 +162,7 @@ class Sam21Segmenter:
                 with self._state(frames) as state:
                     if not overlays:
                         overlays = self._first_overlays(
-                            state, frames[prompt_index], prompt_index, regions, key_mask
+                            state, frames[prompt_index], prompt_index, regions, key_mask, own_mask
                         )
                     else:
                         if start + prompt_index == keyframe:
@@ -184,7 +187,8 @@ class Sam21Segmenter:
                         done.add(index)
                         if on_progress is not None:
                             on_progress(len(done), len(frame_paths))
-        return TrackSummary(len(results["relocated"]), len(results["reused"]))
+        reused = results["reused"]
+        return TrackSummary(len(results["relocated"]), len(reused), tuple(sorted(reused)))
 
     def close(self) -> None:
         """Release GPU memory so ProPainter can use it."""
@@ -235,9 +239,13 @@ class Sam21Segmenter:
         frame_index: int,
         regions: Sequence[Region],
         key_mask: np.ndarray | None,
+        own_mask: np.ndarray | None,
     ) -> list[_OverlayTrack]:
         """Prompt SAM 2.1 on the keyframe with the boxes, or with a mask drawn by hand."""
-        shapes = self._prompt_boxes(state, frame_index, regions)
+        if own_mask is None or key_mask is None:
+            shapes = self._prompt_boxes(state, frame_index, regions)
+        else:
+            shapes = split_by_region(own_mask, regions)
         if key_mask is None:
             return [_OverlayTrack(frame, shape) for shape in shapes]
         overlays = []
