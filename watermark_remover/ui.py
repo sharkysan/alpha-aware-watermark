@@ -1212,7 +1212,7 @@ def _build_settings_tab(gr: Any, ui: dict[str, Any]) -> None:
                     value=PROPAINTER_ENGINE,
                     label="Engine",
                     info="DiffuEraser can help under opaque logos and subtitles. It invents "
-                    "detail, and needs its own installation and about 8 GB of free GPU memory.",
+                    "detail, and needs its own installation and at least 6 GB of free GPU memory.",
                 )
                 ui["diffueraser_dir"] = gr.Textbox(
                     label="DiffuEraser directory",

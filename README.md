@@ -110,7 +110,7 @@ The PyTorch line is for NVIDIA GPUs on Windows; choose another build on [pytorch
 watermark-remove-ui
 ```
 
-<img src="docs/images/ui-main.png" alt="The main tab after a run: input and keyframe on the left, watermark region and mask in the middle, result, progress and log on the right" width="100%">
+<img src="docs/images/ui-main.png" alt="The main tab after a run: input and keyframe on the left, watermark region and mask in the middle, and the before/after view, progress and log on the right" width="100%">
 
 Upload a video, click **Find Logo** or **Find Subtitles**, or draw a box around the overlay, and confirm the mask. **Test 2 Seconds First** shows the result on a short part before you start the whole video, and **Before / After** compares it with the source.
 
