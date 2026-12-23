@@ -170,7 +170,7 @@ It is an option and not the default, because sharper is not the same as closer t
 | ProPainter | **12.7** | **22.5** | **14.2** | 14.9 |
 | ProPainter, then DiffuEraser | 13.6 | 21.8 | 15.7 | **16.3** |
 
-Detail is the mean strength of the Laplacian. On an area of 600×200 pixels, DiffuEraser needed 48 seconds for 34 frames and 5.9 GB of GPU memory. Under translucent logos, detail recovery already brings back the real picture, so DiffuEraser is not needed there.
+Detail is the mean strength of the Laplacian. On an area of 600×200 pixels, DiffuEraser needed 48 seconds for 34 frames and 5.9 GB of GPU memory. While it loads, it also uses up to 12.5 GB of system memory on Windows, so close other large programs first. Under translucent logos, detail recovery already brings back the real picture, so DiffuEraser is not needed there.
 
 ## Evaluation
 
